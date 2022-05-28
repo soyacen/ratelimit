@@ -1,3 +1,5 @@
 # ratelimit
 
 A Go module for request admission and rate limiting.
+
+The local limiter enforces a global token bucket for each instance.

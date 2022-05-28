@@ -3,6 +3,7 @@ package ratelimit
 
 import (
 	"github.com/soyacen/ratelimit/internal/admission"
+	"github.com/soyacen/ratelimit/local"
 )
 
 // Limiter reserves capacity before calling a handler. On success callers
@@ -24,4 +25,17 @@ const (
 var (
 	ErrLimited     = admission.ErrLimited
 	ErrUnavailable = admission.ErrUnavailable
+)
+
+type (
+	LocalConfig = local.Config
+)
+
+// NewLocal creates an independent instance-local token bucket limiter.
+func NewLocal(cfg LocalConfig) (*local.Limiter, error) {
+	return local.New(cfg)
+}
+
+var (
+	_ Limiter = (*local.Limiter)(nil)
 )
