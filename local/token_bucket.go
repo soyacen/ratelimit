@@ -3,6 +3,7 @@ package local
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -41,6 +42,9 @@ func New(cfg Config) (*Limiter, error) {
 func (l *Limiter) configure(next Rules) error {
 	if next.Global != nil {
 		rate := *next.Global
+		if err := rate.Validate(); err != nil {
+			return fmt.Errorf("global: %w", err)
+		}
 		next.Global = &rate
 	}
 

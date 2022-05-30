@@ -1,6 +1,7 @@
 package tokenbucket
 
 import (
+	"errors"
 	"math"
 	"time"
 )
@@ -9,6 +10,13 @@ import (
 type Rate struct {
 	QPS   float64
 	Burst int
+}
+
+func (r Rate) Validate() error {
+	if math.IsNaN(r.QPS) || math.IsInf(r.QPS, 0) || r.QPS <= 0 || r.Burst <= 0 || int64(r.Burst) > 1<<53-1 {
+		return errors.New("QPS must be finite and positive and Burst must be between 1 and 2^53-1")
+	}
+	return nil
 }
 
 // Bucket is owned by a limiter and protected by that limiter's lock.
