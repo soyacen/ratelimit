@@ -11,6 +11,7 @@ import (
 func TestLocalAdmission(t *testing.T) {
 	rate := local.Rate{QPS: 0.0001, Burst: 1}
 	rules := local.Rules{Global: &rate}
+	rules.Endpoints = map[string]local.Rate{"/one": rate}
 	l, err := local.New(local.Config{Rules: rules})
 	if err != nil {
 		t.Fatal(err)
@@ -22,6 +23,8 @@ func TestLocalAdmission(t *testing.T) {
 			t.Fatalf("allow %q: %v, want %v", endpoint, err, want)
 		}
 	}
+	allow("/one", nil)
+	allow("/one", admission.ErrLimited)
 	allow("", nil)
 	allow("", admission.ErrLimited)
 }
