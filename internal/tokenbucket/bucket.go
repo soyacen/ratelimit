@@ -20,6 +20,11 @@ func (r Rate) Validate() error {
 }
 
 // Bucket is owned by a limiter and protected by that limiter's lock.
+// When both global and endpoint limits apply, the local limiter checks both
+// buckets with [Bucket.Available] under one lock and calls [Bucket.Take] on
+// both only if each has a token. Sequential Allow calls on two
+// golang.org/x/time/rate limiters would charge the first bucket even if the
+// second rejects the request.
 type Bucket struct {
 	rate   Rate
 	tokens float64

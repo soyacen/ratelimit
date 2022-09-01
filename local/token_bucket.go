@@ -82,7 +82,7 @@ func (l *Limiter) configure(next Rules) error {
 	return nil
 }
 
-// Allow uses an endpoint bucket when one is configured, or the global bucket.
+// Allow charges the global and endpoint buckets together if both have tokens.
 func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Context, admission.Done, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -98,18 +98,17 @@ func (l *Limiter) take(endpoint string) string {
 	defer l.mu.Unlock()
 	now := time.Now()
 	route := l.endpoints[endpoint]
-	if route != nil {
-		if !route.Available(now) {
-			return "endpoint"
-		}
-		route.Take()
-		return ""
+	if l.global != nil && !l.global.Available(now) {
+		return "global"
+	}
+	if route != nil && !route.Available(now) {
+		return "endpoint"
 	}
 	if l.global != nil {
-		if !l.global.Available(now) {
-			return "global"
-		}
 		l.global.Take()
+	}
+	if route != nil {
+		route.Take()
 	}
 	return ""
 }

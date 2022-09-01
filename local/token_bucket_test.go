@@ -24,7 +24,5 @@ func TestLocalAdmission(t *testing.T) {
 		}
 	}
 	allow("/one", nil)
-	allow("/one", admission.ErrLimited)
-	allow("", nil)
-	allow("", admission.ErrLimited)
+	allow("/two", admission.ErrLimited)
 }
