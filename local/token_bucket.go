@@ -89,14 +89,22 @@ func (l *Limiter) Update(next Rules) error {
 	if next.Global == nil {
 		l.global = nil
 	} else {
-		l.global = tokenbucket.New(*next.Global, now)
+		l.global = updateBucket(l.global, *next.Global, now)
 	}
 	endpoints := make(map[string]*tokenbucket.Bucket, len(next.Endpoints))
 	for endpoint, rate := range next.Endpoints {
-		endpoints[endpoint] = tokenbucket.New(rate, now)
+		endpoints[endpoint] = updateBucket(l.endpoints[endpoint], rate, now)
 	}
 	l.rules, l.endpoints = next, endpoints
 	return nil
+}
+
+func updateBucket(bucket *tokenbucket.Bucket, rate tokenbucket.Rate, now time.Time) *tokenbucket.Bucket {
+	if bucket == nil {
+		return tokenbucket.New(rate, now)
+	}
+	bucket.SetRate(rate, now)
+	return bucket
 }
 
 // Allow charges the global and endpoint buckets together if both have tokens.
