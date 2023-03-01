@@ -23,9 +23,10 @@ func NewHttp(l Limiter) Middleware {
 }
 
 // NewHttpFunc adapts a limiter to an HTTP middleware with an explicit invoker.
+// The router should attach a route with WithHTTPRoute.
 func NewHttpFunc(l Limiter) MiddlewareFunc {
 	return func(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-		ctx, _, err := l.Allow(r.Context(), Request{})
+		ctx, _, err := l.Allow(r.Context(), Request{Endpoint: httpRoute(r)})
 		if err != nil {
 			code := http.StatusInternalServerError
 			switch {
