@@ -1,25 +1,64 @@
 package ratelimit_test
 
 import (
-	"github.com/soyacen/ratelimit"
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/soyacen/ratelimit"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-func TestHTTPMiddleware(t *testing.T) {
-	rules := ratelimit.LocalRules{Version: 1, Endpoints: map[string]ratelimit.Rate{"GET /orders/{id}": {QPS: .001, Burst: 1}}}
-	l, err := ratelimit.NewLocal(ratelimit.LocalConfig{Rules: rules})
-	if err != nil {
-		t.Fatal(err)
+type allowFunc func(context.Context, ratelimit.Request) (context.Context, ratelimit.Done, error)
+
+func (f allowFunc) Allow(ctx context.Context, req ratelimit.Request) (context.Context, ratelimit.Done, error) {
+	return f(ctx, req)
+}
+
+func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		http int
+		grpc codes.Code
+	}{
+		{"limited", ratelimit.ErrLimited, http.StatusTooManyRequests, codes.ResourceExhausted},
+		{"unavailable", ratelimit.ErrUnavailable, http.StatusServiceUnavailable, codes.Unavailable},
+		{"canceled", context.Canceled, http.StatusRequestTimeout, codes.Canceled},
+		{"deadline", context.DeadlineExceeded, http.StatusRequestTimeout, codes.DeadlineExceeded},
+		{"unexpected", errors.New("backend failure"), http.StatusInternalServerError, codes.Internal},
 	}
-	middleware := ratelimit.NewHttp(l)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	for i, want := range []int{http.StatusNoContent, http.StatusTooManyRequests} {
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
-		middleware.ServeHTTP(w, ratelimit.WithHTTPRoute(r, "GET /orders/{id}"))
-		if w.Code != want {
-			t.Fatalf("request %d returned %d, want %d", i, w.Code, want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			limiter := allowFunc(func(context.Context, ratelimit.Request) (context.Context, ratelimit.Done, error) {
+				return nil, nil, fmt.Errorf("private backend detail: %w", tt.err)
+			})
+
+			w := httptest.NewRecorder()
+			ratelimit.NewHttpFunc(limiter)(w, httptest.NewRequest(http.MethodGet, "/test", nil),
+				func(http.ResponseWriter, *http.Request) { t.Fatal("HTTP handler ran after admission failed") })
+			if w.Code != tt.http || w.Body.String() != http.StatusText(tt.http)+"\n" {
+				t.Fatalf("HTTP response = %d %q, want %d and its public status text", w.Code, w.Body.String(), tt.http)
+			}
+
+			response, err := ratelimit.NewGrpc(limiter)(context.Background(), nil, &grpc.UnaryServerInfo{},
+				func(context.Context, any) (any, error) {
+					t.Fatal("gRPC handler ran after admission failed")
+					return nil, nil
+				})
+			if response != nil || status.Code(err) != tt.grpc {
+				t.Fatalf("gRPC response = %v, %v, want nil, %v", response, err, tt.grpc)
+			}
+			if tt.grpc != codes.Canceled && tt.grpc != codes.DeadlineExceeded &&
+				strings.Contains(status.Convert(err).Message(), "private backend detail") {
+				t.Fatalf("gRPC exposed a backend error: %v", err)
+			}
+		})
 	}
 }

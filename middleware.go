@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Middleware wraps a standard HTTP handler.
@@ -41,5 +45,25 @@ func NewHttpFunc(l Limiter) MiddlewareFunc {
 			return
 		}
 		next(w, r.WithContext(ctx))
+	}
+}
+
+// NewGrpc adapts a limiter to a server-side unary interceptor.
+func NewGrpc(l Limiter) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		ctx, _, err := l.Allow(ctx, Request{Endpoint: info.FullMethod})
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrLimited):
+				return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
+			case errors.Is(err, ErrUnavailable):
+				return nil, status.Error(codes.Unavailable, "limiter unavailable")
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+				return nil, status.FromContextError(err).Err()
+			default:
+				return nil, status.Error(codes.Internal, "rate limiter failed")
+			}
+		}
+		return next(ctx, req)
 	}
 }
