@@ -2,7 +2,10 @@ module github.com/soyacen/ratelimit
 
 go 1.18
 
-require google.golang.org/grpc v1.50.1
+require (
+	github.com/felixge/httpsnoop v1.0.4
+	google.golang.org/grpc v1.50.1
+)
 
 require (
 	github.com/golang/protobuf v1.5.2 // indirect

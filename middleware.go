@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/felixge/httpsnoop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -30,7 +31,7 @@ func NewHttp(l Limiter) Middleware {
 // The router should attach a route with WithHTTPRoute.
 func NewHttpFunc(l Limiter) MiddlewareFunc {
 	return func(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-		ctx, _, err := l.Allow(r.Context(), Request{Endpoint: httpRoute(r)})
+		ctx, done, err := l.Allow(r.Context(), Request{Endpoint: httpRoute(r)})
 		if err != nil {
 			code := http.StatusInternalServerError
 			switch {
@@ -44,7 +45,22 @@ func NewHttpFunc(l Limiter) MiddlewareFunc {
 			http.Error(w, http.StatusText(code), code)
 			return
 		}
-		next(w, r.WithContext(ctx))
+		request := r.WithContext(ctx)
+		if done == nil {
+			next(w, request)
+			return
+		}
+		result := Panic
+		defer func() { done(result) }()
+		recorded := httpsnoop.CaptureMetricsFn(w, func(writer http.ResponseWriter) { next(writer, request) })
+		switch {
+		case ctx.Err() != nil:
+			result = Canceled
+		case recorded.Code >= 500:
+			result = Failure
+		default:
+			result = Success
+		}
 	}
 }
 

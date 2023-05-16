@@ -21,6 +21,8 @@ func (f allowFunc) Allow(ctx context.Context, req ratelimit.Request) (context.Co
 	return f(ctx, req)
 }
 
+type handlerContextKey struct{}
+
 func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -58,6 +60,74 @@ func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 			if tt.grpc != codes.Canceled && tt.grpc != codes.DeadlineExceeded &&
 				strings.Contains(status.Convert(err).Message(), "private backend detail") {
 				t.Fatalf("gRPC exposed a backend error: %v", err)
+			}
+		})
+	}
+}
+
+func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
+	tests := []struct {
+		name   string
+		code   int
+		cancel bool
+		panic  bool
+		want   ratelimit.Result
+	}{
+		{"success", http.StatusNoContent, false, false, ratelimit.Success},
+		{"client error", http.StatusNotFound, false, false, ratelimit.Success},
+		{"server error", http.StatusBadGateway, false, false, ratelimit.Failure},
+		{"lease canceled", http.StatusBadGateway, true, false, ratelimit.Canceled},
+		{"panic", 0, false, true, ratelimit.Panic},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var outcomes []ratelimit.Result
+			var cancel context.CancelFunc
+			limiter := allowFunc(func(ctx context.Context, req ratelimit.Request) (context.Context, ratelimit.Done, error) {
+				if req.Endpoint != "GET /orders/{id}" {
+					t.Fatalf("received endpoint %q", req.Endpoint)
+				}
+				ctx, cancel = context.WithCancel(context.WithValue(ctx, handlerContextKey{}, "lease"))
+				t.Cleanup(func() { cancel() })
+				return ctx, func(result ratelimit.Result) { outcomes = append(outcomes, result) }, nil
+			})
+			run := func() {
+				r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+				r = ratelimit.WithHTTPRoute(r, "GET /orders/{id}")
+				w := httptest.NewRecorder()
+				ratelimit.NewHttpFunc(limiter)(w, r, func(w http.ResponseWriter, r *http.Request) {
+					if r.Context().Value(handlerContextKey{}) != "lease" {
+						t.Fatal("handler did not receive the limiter context")
+					}
+					if tt.cancel {
+						cancel()
+						if !errors.Is(r.Context().Err(), context.Canceled) {
+							t.Fatal("handler context did not receive lease cancellation")
+						}
+					}
+					if tt.panic {
+						panic("handler panic")
+					}
+					w.WriteHeader(tt.code)
+				})
+				if w.Code != tt.code {
+					t.Fatalf("response = %d, want %d", w.Code, tt.code)
+				}
+			}
+			if tt.panic {
+				func() {
+					defer func() {
+						if got := recover(); got != "handler panic" {
+							t.Errorf("recovered %v, want original handler panic", got)
+						}
+					}()
+					run()
+				}()
+			} else {
+				run()
+			}
+			if len(outcomes) != 1 || outcomes[0] != tt.want {
+				t.Fatalf("completion outcomes = %v, want [%s]", outcomes, tt.want)
 			}
 		})
 	}
