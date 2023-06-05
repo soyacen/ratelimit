@@ -132,3 +132,57 @@ func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
 		})
 	}
 }
+
+func TestGRPCCompletionOutcomeAndContext(t *testing.T) {
+	tests := []struct {
+		name       string
+		handlerErr error
+		cancel     bool
+		track      bool
+		want       ratelimit.Result
+	}{
+		{"untracked", nil, false, false, ""},
+		{"success", nil, false, true, ratelimit.Success},
+		{"client error", status.Error(codes.InvalidArgument, "invalid order"), false, true, ratelimit.Success},
+		{"server error", status.Error(codes.Unavailable, "orders service down"), false, true, ratelimit.Failure},
+		{"handler canceled", status.Error(codes.Canceled, "canceled"), false, true, ratelimit.Canceled},
+		{"lease canceled", nil, true, true, ratelimit.Canceled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var outcomes []ratelimit.Result
+			var cancel context.CancelFunc
+			const method = "/orders.Service/Get"
+			limiter := allowFunc(func(ctx context.Context, req ratelimit.Request) (context.Context, ratelimit.Done, error) {
+				if req.Endpoint != method {
+					t.Fatalf("received endpoint %q, want %q", req.Endpoint, method)
+				}
+				ctx, cancel = context.WithCancel(context.WithValue(ctx, handlerContextKey{}, "lease"))
+				t.Cleanup(func() { cancel() })
+				if !tt.track {
+					return ctx, nil, nil
+				}
+				return ctx, func(result ratelimit.Result) { outcomes = append(outcomes, result) }, nil
+			})
+			response, err := ratelimit.NewGrpc(limiter)(context.Background(), "order request", &grpc.UnaryServerInfo{FullMethod: method},
+				func(ctx context.Context, req any) (any, error) {
+					if ctx.Value(handlerContextKey{}) != "lease" || req != "order request" {
+						t.Fatal("handler did not receive the limiter context and the RPC input")
+					}
+					if tt.cancel {
+						cancel()
+						if !errors.Is(ctx.Err(), context.Canceled) {
+							t.Fatal("handler context did not receive lease cancellation")
+						}
+					}
+					return "order response", tt.handlerErr
+				})
+			if response != "order response" || err != tt.handlerErr {
+				t.Fatalf("response = %v, %v, want the original handler result", response, err)
+			}
+			if tt.track && (len(outcomes) != 1 || outcomes[0] != tt.want) || !tt.track && len(outcomes) != 0 {
+				t.Fatalf("completion outcomes = %v, want %q (tracked: %v)", outcomes, tt.want, tt.track)
+			}
+		})
+	}
+}

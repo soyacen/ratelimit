@@ -67,7 +67,7 @@ func NewHttpFunc(l Limiter) MiddlewareFunc {
 // NewGrpc adapts a limiter to a server-side unary interceptor.
 func NewGrpc(l Limiter) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		ctx, _, err := l.Allow(ctx, Request{Endpoint: info.FullMethod})
+		ctx, done, err := l.Allow(ctx, Request{Endpoint: info.FullMethod})
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrLimited):
@@ -80,6 +80,23 @@ func NewGrpc(l Limiter) grpc.UnaryServerInterceptor {
 				return nil, status.Error(codes.Internal, "rate limiter failed")
 			}
 		}
-		return next(ctx, req)
+		if done == nil {
+			return next(ctx, req)
+		}
+		result := Panic
+		defer func() { done(result) }()
+		response, handlerErr := next(ctx, req)
+		switch {
+		case ctx.Err() != nil, status.Code(handlerErr) == codes.Canceled:
+			result = Canceled
+		default:
+			switch status.Code(handlerErr) {
+			case codes.Unknown, codes.DeadlineExceeded, codes.Internal, codes.Unavailable, codes.DataLoss:
+				result = Failure
+			default:
+				result = Success
+			}
+		}
+		return response, handlerErr
 	}
 }
