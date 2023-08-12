@@ -48,12 +48,12 @@ func (b *Bucket) Take() {
 func (b *Bucket) SetRate(rate Rate, now time.Time) {
 	b.refill(now)
 	b.rate = rate
-	b.tokens = math.Min(b.tokens, float64(rate.Burst))
+	b.tokens = min(b.tokens, float64(rate.Burst))
 }
 
 func (b *Bucket) refill(now time.Time) {
 	if elapsed := now.Sub(b.last); elapsed > 0 {
-		b.tokens = math.Min(float64(b.rate.Burst), b.tokens+elapsed.Seconds()*b.rate.QPS)
+		b.tokens = min(float64(b.rate.Burst), b.tokens+elapsed.Seconds()*b.rate.QPS)
 		b.last = now
 	}
 }

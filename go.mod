@@ -1,6 +1,6 @@
 module github.com/soyacen/ratelimit
 
-go 1.18
+go 1.21.0
 
 require (
 	github.com/felixge/httpsnoop v1.0.4

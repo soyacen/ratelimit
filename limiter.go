@@ -2,6 +2,7 @@
 package ratelimit
 
 import (
+	"github.com/soyacen/ratelimit/adaptive"
 	"github.com/soyacen/ratelimit/internal/admission"
 	"github.com/soyacen/ratelimit/local"
 )
@@ -29,6 +30,8 @@ var (
 
 type (
 	LocalConfig = local.Config
+	BBRConfig   = adaptive.BBRConfig
+	BBRSettings = adaptive.BBRSettings
 )
 
 // NewLocal creates an independent instance-local token bucket limiter.
@@ -36,6 +39,17 @@ func NewLocal(cfg LocalConfig) (*local.Limiter, error) {
 	return local.New(cfg)
 }
 
+// NewBBR creates an instance-wide adaptive concurrency limiter.
+func NewBBR(cfg BBRConfig) (*adaptive.BBR, error) {
+	return adaptive.NewBBR(cfg)
+}
+
+// DefaultBBRSettings returns the default BBR tuning.
+func DefaultBBRSettings() BBRSettings {
+	return adaptive.DefaultBBRSettings()
+}
+
 var (
 	_ Limiter = (*local.Limiter)(nil)
+	_ Limiter = (*adaptive.BBR)(nil)
 )

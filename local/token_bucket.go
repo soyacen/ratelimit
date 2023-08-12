@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 	"time"
@@ -51,11 +52,7 @@ func (l *Limiter) Update(next Rules) error {
 	if len(next.Endpoints) == 0 {
 		next.Endpoints = nil
 	} else {
-		endpoints := make(map[string]Rate, len(next.Endpoints))
-		for endpoint, rate := range next.Endpoints {
-			endpoints[endpoint] = rate
-		}
-		next.Endpoints = endpoints
+		next.Endpoints = maps.Clone(next.Endpoints)
 	}
 	if next.Global != nil {
 		rate := *next.Global
