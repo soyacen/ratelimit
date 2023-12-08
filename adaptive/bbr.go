@@ -3,6 +3,7 @@ package adaptive
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -37,12 +38,24 @@ type BBRConfig struct {
 	CPUUsage CPUUsage
 }
 
+type bbrBucket struct {
+	start int64
+	count int64
+	total float64
+}
+
 // BBR adapts a shared concurrency limit from CPU, throughput and latency.
 type BBR struct {
 	mu       sync.Mutex
 	settings BBRSettings
-	origin   time.Time
-	inFlight int64
+	buckets  []bbrBucket
+	sample   CPUUsage
+
+	origin    time.Time
+	inFlight  int64
+	cached    bool
+	cacheTick int64
+	estimated int64
 }
 
 // NewBBR constructs a process-local adaptive concurrency limiter.
@@ -50,12 +63,16 @@ func NewBBR(cfg BBRConfig) (*BBR, error) {
 	if cfg.Settings == (BBRSettings{}) {
 		cfg.Settings = DefaultBBRSettings()
 	}
-	l := &BBR{}
+	if cfg.CPUUsage == nil {
+		cfg.CPUUsage = defaultCPU
+	}
+	l := &BBR{sample: cfg.CPUUsage}
 	if err := validateBBR(cfg.Settings); err != nil {
 		return nil, err
 	}
 	l.settings = cfg.Settings
 	l.origin = time.Now()
+	l.buckets = make([]bbrBucket, cfg.Settings.Buckets)
 	return l, nil
 }
 
@@ -86,7 +103,11 @@ func (l *BBR) reserve() (time.Time, int64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	estimate := l.capacity(now)
 	limit := l.settings.HardInFlight
+	if estimate > 0 {
+		limit = min(limit, estimate)
+	}
 	if l.inFlight >= limit {
 		return now, limit, false
 	}
@@ -97,5 +118,41 @@ func (l *BBR) reserve() (time.Time, int64, bool) {
 func (l *BBR) complete(started time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
+	tick := int64(now.Sub(l.origin) / (l.settings.Window / time.Duration(l.settings.Buckets)))
+	bucket := &l.buckets[tick%int64(len(l.buckets))]
+	if bucket.start != tick {
+		*bucket = bbrBucket{start: tick}
+	}
+	bucket.count++
+	bucket.total += max(time.Millisecond, now.Sub(started)).Seconds()
 	l.inFlight--
+}
+
+func (l *BBR) capacity(now time.Time) int64 {
+	period := l.settings.Window / time.Duration(l.settings.Buckets)
+	tick := int64(now.Sub(l.origin) / period)
+	if l.cached && l.cacheTick == tick {
+		return l.estimated
+	}
+	var peak int64
+	minLatency := math.Inf(1)
+	for _, bucket := range l.buckets {
+		age := tick - bucket.start
+		if bucket.count > 0 && age > 0 && age < int64(len(l.buckets)) {
+			peak = max(peak, bucket.count)
+			minLatency = min(minLatency, bucket.total/float64(bucket.count))
+		}
+	}
+	l.estimated = 0
+	if peak > 0 {
+		estimate := math.Ceil(float64(peak) * minLatency / period.Seconds())
+		if estimate >= float64(l.settings.HardInFlight) {
+			l.estimated = l.settings.HardInFlight
+		} else {
+			l.estimated = max(1, int64(estimate))
+		}
+	}
+	l.cached, l.cacheTick = true, tick
+	return l.estimated
 }
