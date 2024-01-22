@@ -51,11 +51,12 @@ type BBR struct {
 	buckets  []bbrBucket
 	sample   CPUUsage
 
-	origin    time.Time
-	inFlight  int64
-	cached    bool
-	cacheTick int64
-	estimated int64
+	origin      time.Time
+	inFlight    int64
+	recoverTill time.Time
+	cached      bool
+	cacheTick   int64
+	estimated   int64
 }
 
 // NewBBR constructs a process-local adaptive concurrency limiter.
@@ -90,7 +91,8 @@ func (l *BBR) Allow(ctx context.Context, _ admission.Request) (context.Context, 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	now, _, ok := l.reserve()
+	cpu, available := cpuReading(l.sample)
+	now, _, ok := l.reserve(cpu, available)
 	if !ok {
 		return nil, nil, admission.Limited("BBR concurrency")
 	}
@@ -99,16 +101,23 @@ func (l *BBR) Allow(ctx context.Context, _ admission.Request) (context.Context, 
 	}), nil
 }
 
-func (l *BBR) reserve() (time.Time, int64, bool) {
+func (l *BBR) reserve(cpu float64, available bool) (time.Time, int64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
 	estimate := l.capacity(now)
 	limit := l.settings.HardInFlight
-	if estimate > 0 {
+	overloaded := available && cpu >= l.settings.CPUThreshold
+	switch {
+	case !available || estimate == 0:
+		limit = l.settings.WarmupInFlight
+	case overloaded || now.Before(l.recoverTill):
 		limit = min(limit, estimate)
 	}
 	if l.inFlight >= limit {
+		if overloaded {
+			l.recoverTill = now.Add(l.settings.Recovery)
+		}
 		return now, limit, false
 	}
 	l.inFlight++
