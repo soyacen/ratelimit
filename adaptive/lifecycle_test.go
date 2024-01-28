@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
 )
 
@@ -42,4 +43,58 @@ func TestBBRConstrainsOverloadAndKeepsLimitDuringRecovery(t *testing.T) {
 	if l.inFlight != 0 {
 		t.Fatalf("in flight after completion = %d", l.inFlight)
 	}
+}
+
+func TestBBRUpdatePreservesActiveSlots(t *testing.T) {
+	s := DefaultBBRSettings()
+	s.WarmupInFlight, s.HardInFlight = 2, 2
+	l, err := NewBBR(BBRConfig{Settings: s, CPUUsage: func() (float64, bool) { return 0, false }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Update(s); err != nil {
+		t.Fatalf("identical update: %v", err)
+	}
+	bad := s
+	bad.Buckets = 0
+	if _, err := NewBBR(BBRConfig{Settings: bad}); err == nil {
+		t.Fatal("constructor accepted an invalid bucket count")
+	}
+
+	_, first, err := l.Allow(context.Background(), admission.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := s
+	next.WarmupInFlight, next.HardInFlight = 1, 1
+	if err := l.Update(next); err == nil {
+		t.Fatal("changed settings were accepted with the active version")
+	}
+	next.Version++
+	next.Buckets /= 2
+	if err := l.Update(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Update(s); !errors.Is(err, config.ErrStaleVersion) {
+		t.Fatalf("stale update returned %v", err)
+	}
+	if _, _, err := l.Allow(context.Background(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
+		t.Fatalf("an in-flight slot was discarded during update: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := l.Allow(canceled, admission.Request{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled admission: %v", err)
+	}
+	first(admission.Success)
+	first(admission.Success)
+	_, nextDone, err := l.Allow(context.Background(), admission.Request{})
+	if err != nil {
+		t.Fatalf("slot not available after request completion: %v", err)
+	}
+	if _, _, err := l.Allow(context.Background(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
+		t.Fatalf("duplicate completion freed a slot: %v", err)
+	}
+	nextDone(admission.Success)
 }

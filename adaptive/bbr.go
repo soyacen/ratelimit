@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
 )
 
@@ -68,21 +69,35 @@ func NewBBR(cfg BBRConfig) (*BBR, error) {
 		cfg.CPUUsage = defaultCPU
 	}
 	l := &BBR{sample: cfg.CPUUsage}
-	if err := validateBBR(cfg.Settings); err != nil {
+	if err := l.Update(cfg.Settings); err != nil {
 		return nil, err
 	}
-	l.settings = cfg.Settings
-	l.origin = time.Now()
-	l.buckets = make([]bbrBucket, cfg.Settings.Buckets)
 	return l, nil
 }
 
-func validateBBR(next BBRSettings) error {
+// Update atomically applies new tuning while preserving in-flight requests.
+func (l *BBR) Update(next BBRSettings) error {
 	if next.Buckets < 2 || next.Buckets > 1000 || next.Window/time.Duration(next.Buckets) < time.Millisecond ||
 		!(next.CPUThreshold > 0 && next.CPUThreshold <= 1) || next.Recovery <= 0 ||
 		next.WarmupInFlight < 1 || next.WarmupInFlight > next.HardInFlight {
 		return errors.New("invalid BBR settings")
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := config.CheckVersion(l.settings.Version, next.Version); err != nil {
+		return err
+	}
+	if next.Version == l.settings.Version && l.settings != next {
+		return errors.New("different BBR settings require a new configuration version")
+	}
+	if l.settings.Window != next.Window || l.settings.Buckets != next.Buckets {
+		l.buckets = make([]bbrBucket, next.Buckets)
+		l.origin = time.Now()
+	}
+	if l.settings != next {
+		l.cached = false
+	}
+	l.settings = next
 	return nil
 }
 
