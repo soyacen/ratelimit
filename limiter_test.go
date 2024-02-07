@@ -3,6 +3,8 @@ package ratelimit_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/soyacen/ratelimit"
@@ -61,5 +63,46 @@ func TestBBRSlotIsSharedAndReleasedOnPanic(t *testing.T) {
 	}()
 	if err := call("/test.Service/Two", normal); err != nil {
 		t.Fatalf("slot leaked on panic: %v", err)
+	}
+}
+
+func TestHTTPAdaptersApplyStableRouteAndGlobalLimits(t *testing.T) {
+	l, err := ratelimit.NewLocal(ratelimit.LocalConfig{Rules: ratelimit.LocalRules{
+		Version: 1,
+		Global:  &ratelimit.Rate{QPS: 0.001, Burst: 2},
+		Endpoints: map[string]ratelimit.Rate{
+			"GET /items/{id}": {QPS: 0.001, Burst: 1},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") == "" {
+			t.Error("ServeMux did not dispatch to the parameterized handler")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	wrapped := ratelimit.NewHttp(l)(mux)
+	assertHTTP := func(path string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		wrapped.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: got %d, want %d", path, w.Code, want)
+		}
+	}
+	assertHTTP("/items/1", http.StatusNoContent)
+	assertHTTP("/items/2", http.StatusTooManyRequests)
+
+	invoke := ratelimit.NewHttpFunc(l)
+	for _, want := range []int{http.StatusCreated, http.StatusTooManyRequests} {
+		w := httptest.NewRecorder()
+		r := ratelimit.WithHTTPRoute(httptest.NewRequest(http.MethodGet, "/reports/1", nil), "GET /reports/{id}")
+		invoke(w, r, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) })
+		if w.Code != want {
+			t.Fatalf("NewHttpFunc: got %d, want %d", w.Code, want)
+		}
 	}
 }

@@ -19,3 +19,8 @@ func httpRoute(r *http.Request) string {
 	}
 	return ""
 }
+
+// A ServeMux can resolve the pattern before dispatch when NewHttp wraps it.
+type httpPatternResolver interface {
+	Handler(*http.Request) (http.Handler, string)
+}

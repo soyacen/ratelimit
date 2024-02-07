@@ -9,3 +9,7 @@ Wrap HTTP handlers with NewHttp.
 Use NewGrpc as a gRPC unary server interceptor.
 
 Use NewGrpc as a gRPC unary server interceptor.
+
+Standard ServeMux route templates can be used as endpoint rules.
+
+Standard ServeMux route templates can be used as endpoint rules.

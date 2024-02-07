@@ -21,7 +21,13 @@ type MiddlewareFunc = func(http.ResponseWriter, *http.Request, http.HandlerFunc)
 func NewHttp(l Limiter) Middleware {
 	run := NewHttpFunc(l)
 	return func(next http.Handler) http.Handler {
+		resolver, resolvesRoute := next.(httpPatternResolver)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if resolvesRoute && httpRoute(r) == "" {
+				if _, pattern := resolver.Handler(r); pattern != "" {
+					r = WithHTTPRoute(r, pattern)
+				}
+			}
 			run(w, r, next.ServeHTTP)
 		})
 	}
