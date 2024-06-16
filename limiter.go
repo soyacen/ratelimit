@@ -29,9 +29,11 @@ var (
 )
 
 type (
-	LocalConfig = local.Config
-	BBRConfig   = adaptive.BBRConfig
-	BBRSettings = adaptive.BBRSettings
+	LocalConfig  = local.Config
+	BBRConfig    = adaptive.BBRConfig
+	BBRSettings  = adaptive.BBRSettings
+	AIMDConfig   = adaptive.AIMDConfig
+	AIMDSettings = adaptive.AIMDSettings
 )
 
 // NewLocal creates an independent instance-local token bucket limiter.
@@ -49,7 +51,18 @@ func DefaultBBRSettings() BBRSettings {
 	return adaptive.DefaultBBRSettings()
 }
 
+// NewAIMD creates an instance-wide adaptive rate limiter with its own token bucket.
+func NewAIMD(cfg AIMDConfig) (*adaptive.AIMD, error) {
+	return adaptive.NewAIMD(cfg)
+}
+
+// DefaultAIMDSettings returns the default AIMD tuning.
+func DefaultAIMDSettings() AIMDSettings {
+	return adaptive.DefaultAIMDSettings()
+}
+
 var (
 	_ Limiter = (*local.Limiter)(nil)
 	_ Limiter = (*adaptive.BBR)(nil)
+	_ Limiter = (*adaptive.AIMD)(nil)
 )

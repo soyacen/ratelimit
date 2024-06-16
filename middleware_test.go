@@ -186,3 +186,38 @@ func TestGRPCCompletionOutcomeAndContext(t *testing.T) {
 		})
 	}
 }
+
+func TestAIMDMiddlewareSharesOneBucketAcrossEndpoints(t *testing.T) {
+	settings := ratelimit.DefaultAIMDSettings()
+	settings.InitialQPS, settings.MinQPS = 0.001, 0.001
+	settings.Burst = 1
+	limiter, err := ratelimit.NewAIMD(ratelimit.AIMDConfig{
+		Settings: settings, CPUUsage: func() (float64, bool) { return 0, false },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := limiter.Allow(ctx, ratelimit.Request{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled admission = %v", err)
+	}
+
+	handler := ratelimit.NewHttp(limiter)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, call := range []struct {
+		path string
+		want int
+	}{
+		{"/orders", http.StatusNoContent},
+		{"/reports", http.StatusTooManyRequests},
+	} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, call.path, nil))
+		if w.Code != call.want {
+			t.Fatalf("%s response = %d, want %d", call.path, w.Code, call.want)
+		}
+	}
+}
