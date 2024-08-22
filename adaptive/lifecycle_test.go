@@ -98,3 +98,48 @@ func TestBBRUpdatePreservesActiveSlots(t *testing.T) {
 	}
 	nextDone(admission.Success)
 }
+
+func TestAIMDUpdatesTuningAndSamplesCompletedRequests(t *testing.T) {
+	l, err := NewAIMD(AIMDConfig{CPUUsage: func() (float64, bool) { return 0.9, true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := DefaultAIMDSettings()
+	if err := l.Update(s); err != nil {
+		t.Fatalf("identical update: %v", err)
+	}
+	l.next = time.Now().Add(-time.Second)
+	_, done, err := l.Allow(context.Background(), admission.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done(admission.Canceled)
+	if l.qps != s.InitialQPS*s.DecreaseFactor || l.completed != 0 {
+		t.Fatalf("QPS = %g, completed = %d; want decrease and no sample from cancellation", l.qps, l.completed)
+	}
+
+	next := s
+	next.MinQPS, next.InitialQPS, next.MaxQPS = 100, 200, 600
+	if err := l.Update(next); err == nil {
+		t.Fatal("changed bounds were accepted with the active version")
+	}
+	next.Version++
+	if err := l.Update(next); err != nil {
+		t.Fatal(err)
+	}
+	if l.qps != next.MaxQPS {
+		t.Fatalf("updated QPS = %g, want clamp to %g", l.qps, next.MaxQPS)
+	}
+	if err := l.Update(s); !errors.Is(err, config.ErrStaleVersion) {
+		t.Fatalf("stale update returned %v", err)
+	}
+
+	next.MinSamples, next.ErrorThreshold = 0, 0.5
+	if _, err := NewAIMD(AIMDConfig{Settings: next}); err == nil {
+		t.Fatal("constructor accepted feedback with a zero sample threshold")
+	}
+	next.Burst = 0
+	if err := l.Update(next); err == nil {
+		t.Fatal("accepted a zero burst")
+	}
+}
