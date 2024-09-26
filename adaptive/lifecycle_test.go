@@ -143,3 +143,29 @@ func TestAIMDUpdatesTuningAndSamplesCompletedRequests(t *testing.T) {
 		t.Fatal("accepted a zero burst")
 	}
 }
+
+func TestDefaultCPUReadsSuccessiveProcessSamples(t *testing.T) {
+	deadline := time.After(4 * time.Second)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var first time.Time
+	for {
+		usage, available := defaultCPU()
+		if available {
+			if !(usage >= 0 && usage <= 1) {
+				t.Fatalf("CPU sample %v was not normalized", usage)
+			}
+			current := cpu.Load().at
+			if first.IsZero() {
+				first = current
+			} else if current.After(first) {
+				return
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatal("process sampler did not produce two successive samples")
+		case <-ticker.C:
+		}
+	}
+}
