@@ -28,7 +28,7 @@ var (
 func defaultCPU() (float64, bool) {
 	startCPU.Do(func() { go collectCPU() })
 	sample := cpu.Load()
-	if sample == nil {
+	if sample == nil || time.Since(sample.at) > 2*time.Second {
 		return 0, false
 	}
 	return sample.usage, true
@@ -64,4 +64,8 @@ func normalizeCPU(percent, capacity float64) float64 {
 	return min(1, percent/(100*capacity))
 }
 
-func cpuReading(collect CPUUsage) (float64, bool) { return collect() }
+func cpuReading(collect CPUUsage) (float64, bool) {
+	usage, valid := collect()
+	// This also rejects NaN.
+	return usage, valid && usage >= 0 && usage <= 1
+}
