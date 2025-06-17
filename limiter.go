@@ -1,8 +1,10 @@
+// Package ratelimit provides independently configurable local and distributed
 // limiters and adapters for HTTP and gRPC Unary handlers.
 package ratelimit
 
 import (
 	"github.com/soyacen/ratelimit/adaptive"
+	"github.com/soyacen/ratelimit/distributed"
 	"github.com/soyacen/ratelimit/internal/admission"
 	"github.com/soyacen/ratelimit/local"
 )
@@ -26,10 +28,12 @@ const (
 var (
 	ErrLimited     = admission.ErrLimited
 	ErrUnavailable = admission.ErrUnavailable
+	ErrLeaseLost   = distributed.ErrLeaseLost
 )
 
 type (
 	LocalConfig  = local.Config
+	RedisConfig  = distributed.Config
 	BBRConfig    = adaptive.BBRConfig
 	BBRSettings  = adaptive.BBRSettings
 	AIMDConfig   = adaptive.AIMDConfig
@@ -61,8 +65,14 @@ func DefaultAIMDSettings() AIMDSettings {
 	return adaptive.DefaultAIMDSettings()
 }
 
+// NewRedis creates an independent Redis cluster concurrency limiter.
+func NewRedis(cfg RedisConfig) (*distributed.Limiter, error) {
+	return distributed.New(cfg)
+}
+
 var (
 	_ Limiter = (*local.Limiter)(nil)
 	_ Limiter = (*adaptive.BBR)(nil)
 	_ Limiter = (*adaptive.AIMD)(nil)
+	_ Limiter = (*distributed.Limiter)(nil)
 )

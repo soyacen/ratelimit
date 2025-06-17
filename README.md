@@ -15,3 +15,5 @@ Standard ServeMux route templates can be used as endpoint rules.
 Standard ServeMux route templates can be used as endpoint rules.
 
 BBR and AIMD provide instance-wide adaptive limits.
+
+Use NewRedis for a concurrency limit shared across instances.

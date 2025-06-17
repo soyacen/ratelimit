@@ -25,7 +25,7 @@ func TestBBRConstrainsOverloadAndKeepsLimitDuringRecovery(t *testing.T) {
 
 	allow := func(want error) admission.Done {
 		t.Helper()
-		_, done, err := l.Allow(context.Background(), admission.Request{})
+		_, done, err := l.Allow(t.Context(), admission.Request{})
 		if !errors.Is(err, want) {
 			t.Fatalf("admission = %v, want %v", err, want)
 		}
@@ -61,7 +61,7 @@ func TestBBRUpdatePreservesActiveSlots(t *testing.T) {
 		t.Fatal("constructor accepted an invalid bucket count")
 	}
 
-	_, first, err := l.Allow(context.Background(), admission.Request{})
+	_, first, err := l.Allow(t.Context(), admission.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,22 +78,22 @@ func TestBBRUpdatePreservesActiveSlots(t *testing.T) {
 	if err := l.Update(s); !errors.Is(err, config.ErrStaleVersion) {
 		t.Fatalf("stale update returned %v", err)
 	}
-	if _, _, err := l.Allow(context.Background(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
+	if _, _, err := l.Allow(t.Context(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
 		t.Fatalf("an in-flight slot was discarded during update: %v", err)
 	}
 
-	canceled, cancel := context.WithCancel(context.Background())
+	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := l.Allow(canceled, admission.Request{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled admission: %v", err)
 	}
 	first(admission.Success)
 	first(admission.Success)
-	_, nextDone, err := l.Allow(context.Background(), admission.Request{})
+	_, nextDone, err := l.Allow(t.Context(), admission.Request{})
 	if err != nil {
 		t.Fatalf("slot not available after request completion: %v", err)
 	}
-	if _, _, err := l.Allow(context.Background(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
+	if _, _, err := l.Allow(t.Context(), admission.Request{}); !errors.Is(err, admission.ErrLimited) {
 		t.Fatalf("duplicate completion freed a slot: %v", err)
 	}
 	nextDone(admission.Success)
@@ -109,7 +109,7 @@ func TestAIMDUpdatesTuningAndSamplesCompletedRequests(t *testing.T) {
 		t.Fatalf("identical update: %v", err)
 	}
 	l.next = time.Now().Add(-time.Second)
-	_, done, err := l.Allow(context.Background(), admission.Request{})
+	_, done, err := l.Allow(t.Context(), admission.Request{})
 	if err != nil {
 		t.Fatal(err)
 	}

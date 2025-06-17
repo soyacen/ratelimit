@@ -1,0 +1,97 @@
+package distributed_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/soyacen/ratelimit"
+	"github.com/soyacen/ratelimit/distributed"
+)
+
+func newLimiter(t *testing.T, addr string) *distributed.Limiter {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{
+		Addr: addr, ContextTimeoutEnabled: true, DialTimeout: 150 * time.Millisecond,
+		MaxRetries: -1, Protocol: 2, DisableIdentity: true,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	l, err := ratelimit.NewRedis(ratelimit.RedisConfig{
+		Client: client, Namespace: t.Name(), LeaseTTL: 750 * time.Millisecond,
+		CommandTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func admit(t *testing.T, l *distributed.Limiter, endpoint string) (context.Context, ratelimit.Done) {
+	t.Helper()
+	ctx, done, err := l.Allow(context.Background(), ratelimit.Request{Endpoint: endpoint})
+	if err != nil {
+		t.Fatalf("admit %q: %v", endpoint, err)
+	}
+	if done == nil {
+		done = func(ratelimit.Result) {}
+	}
+	t.Cleanup(func() { done(ratelimit.Success) })
+	return ctx, done
+}
+
+func expectDenied(t *testing.T, l *distributed.Limiter, endpoint string, want error) {
+	t.Helper()
+	_, done, err := l.Allow(context.Background(), ratelimit.Request{Endpoint: endpoint})
+	if done != nil {
+		done(ratelimit.Success)
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("admit %q: got %v, want %v", endpoint, err, want)
+	}
+}
+
+func TestRedisConcurrentInstancesShareOneCeiling(t *testing.T) {
+	server := miniredis.RunT(t)
+	limiters := []*distributed.Limiter{newLimiter(t, server.Addr()), newLimiter(t, server.Addr())}
+	ctx := context.Background()
+	if err := limiters[0].Update(ctx, ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	release := make(chan struct{})
+	var attempted, finished sync.WaitGroup
+	var admitted atomic.Int64
+	for i := range 24 {
+		attempted.Add(1)
+		finished.Add(1)
+		go func() {
+			defer finished.Done()
+			<-start
+			_, done, err := limiters[i%2].Allow(ctx, ratelimit.Request{Endpoint: "/test"})
+			if err == nil {
+				admitted.Add(1)
+			} else if !errors.Is(err, ratelimit.ErrLimited) {
+				t.Errorf("unexpected admission result: %v", err)
+			}
+			attempted.Done()
+			if done != nil {
+				<-release
+				done(ratelimit.Success)
+			}
+		}()
+	}
+	close(start)
+	attempted.Wait()
+	close(release)
+	finished.Wait()
+	if got := admitted.Load(); got != 3 {
+		t.Fatalf("admitted %d, want 3", got)
+	}
+}

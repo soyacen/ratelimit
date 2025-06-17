@@ -40,14 +40,14 @@ func TestLocalSnapshotChangesPreserveExistingBuckets(t *testing.T) {
 		t.Fatalf("retry of the same snapshot: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := l.Allow(ctx, admission.Request{Endpoint: "/orders"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request returned %v", err)
 	}
 	admit := func(endpoint string, want error) {
 		t.Helper()
-		_, _, err := l.Allow(context.Background(), admission.Request{Endpoint: endpoint})
+		_, _, err := l.Allow(t.Context(), admission.Request{Endpoint: endpoint})
 		if !errors.Is(err, want) {
 			t.Fatalf("admission for %s returned %v, want %v", endpoint, err, want)
 		}

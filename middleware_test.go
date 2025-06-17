@@ -21,8 +21,6 @@ func (f allowFunc) Allow(ctx context.Context, req ratelimit.Request) (context.Co
 	return f(ctx, req)
 }
 
-type handlerContextKey struct{}
-
 func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -49,7 +47,7 @@ func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 				t.Fatalf("HTTP response = %d %q, want %d and its public status text", w.Code, w.Body.String(), tt.http)
 			}
 
-			response, err := ratelimit.NewGrpc(limiter)(context.Background(), nil, &grpc.UnaryServerInfo{},
+			response, err := ratelimit.NewGrpc(limiter)(t.Context(), nil, &grpc.UnaryServerInfo{},
 				func(context.Context, any) (any, error) {
 					t.Fatal("gRPC handler ran after admission failed")
 					return nil, nil
@@ -64,6 +62,10 @@ func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 		})
 	}
 }
+
+var errLeaseLost = errors.New("lease lost")
+
+type handlerContextKey struct{}
 
 func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
 	tests := []struct {
@@ -82,26 +84,26 @@ func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var outcomes []ratelimit.Result
-			var cancel context.CancelFunc
+			var cancel context.CancelCauseFunc
 			limiter := allowFunc(func(ctx context.Context, req ratelimit.Request) (context.Context, ratelimit.Done, error) {
 				if req.Endpoint != "GET /orders/{id}" {
 					t.Fatalf("received endpoint %q", req.Endpoint)
 				}
-				ctx, cancel = context.WithCancel(context.WithValue(ctx, handlerContextKey{}, "lease"))
-				t.Cleanup(func() { cancel() })
+				ctx, cancel = context.WithCancelCause(context.WithValue(ctx, handlerContextKey{}, "lease"))
+				t.Cleanup(func() { cancel(nil) })
 				return ctx, func(result ratelimit.Result) { outcomes = append(outcomes, result) }, nil
 			})
 			run := func() {
 				r := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
-				r = ratelimit.WithHTTPRoute(r, "GET /orders/{id}")
+				r.Pattern = "GET /orders/{id}"
 				w := httptest.NewRecorder()
 				ratelimit.NewHttpFunc(limiter)(w, r, func(w http.ResponseWriter, r *http.Request) {
 					if r.Context().Value(handlerContextKey{}) != "lease" {
 						t.Fatal("handler did not receive the limiter context")
 					}
 					if tt.cancel {
-						cancel()
-						if !errors.Is(r.Context().Err(), context.Canceled) {
+						cancel(errLeaseLost)
+						if !errors.Is(context.Cause(r.Context()), errLeaseLost) {
 							t.Fatal("handler context did not receive lease cancellation")
 						}
 					}
@@ -151,27 +153,27 @@ func TestGRPCCompletionOutcomeAndContext(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var outcomes []ratelimit.Result
-			var cancel context.CancelFunc
+			var cancel context.CancelCauseFunc
 			const method = "/orders.Service/Get"
 			limiter := allowFunc(func(ctx context.Context, req ratelimit.Request) (context.Context, ratelimit.Done, error) {
 				if req.Endpoint != method {
 					t.Fatalf("received endpoint %q, want %q", req.Endpoint, method)
 				}
-				ctx, cancel = context.WithCancel(context.WithValue(ctx, handlerContextKey{}, "lease"))
-				t.Cleanup(func() { cancel() })
+				ctx, cancel = context.WithCancelCause(context.WithValue(ctx, handlerContextKey{}, "lease"))
+				t.Cleanup(func() { cancel(nil) })
 				if !tt.track {
 					return ctx, nil, nil
 				}
 				return ctx, func(result ratelimit.Result) { outcomes = append(outcomes, result) }, nil
 			})
-			response, err := ratelimit.NewGrpc(limiter)(context.Background(), "order request", &grpc.UnaryServerInfo{FullMethod: method},
+			response, err := ratelimit.NewGrpc(limiter)(t.Context(), "order request", &grpc.UnaryServerInfo{FullMethod: method},
 				func(ctx context.Context, req any) (any, error) {
 					if ctx.Value(handlerContextKey{}) != "lease" || req != "order request" {
 						t.Fatal("handler did not receive the limiter context and the RPC input")
 					}
 					if tt.cancel {
-						cancel()
-						if !errors.Is(ctx.Err(), context.Canceled) {
+						cancel(errLeaseLost)
+						if !errors.Is(context.Cause(ctx), errLeaseLost) {
 							t.Fatal("handler context did not receive lease cancellation")
 						}
 					}
@@ -198,7 +200,7 @@ func TestAIMDMiddlewareSharesOneBucketAcrossEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := limiter.Allow(ctx, ratelimit.Request{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled admission = %v", err)

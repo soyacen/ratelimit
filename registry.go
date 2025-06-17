@@ -17,7 +17,7 @@ func httpRoute(r *http.Request) string {
 	if endpoint, ok := r.Context().Value(httpRouteKey{}).(string); ok && endpoint != "" {
 		return endpoint
 	}
-	return ""
+	return r.Pattern
 }
 
 // A ServeMux can resolve the pattern before dispatch when NewHttp wraps it.
