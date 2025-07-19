@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
@@ -41,8 +42,9 @@ type Limit struct {
 
 // Rules is a complete versioned snapshot. A nil Global disables the global cap.
 type Rules struct {
-	Version uint64
-	Global  *Limit
+	Version   uint64
+	Global    *Limit
+	Endpoints map[string]Limit
 }
 
 // Config selects the Redis service namespace, lease timings and telemetry.
@@ -110,7 +112,11 @@ func (l *Limiter) Update(ctx context.Context, next Rules) error {
 	if next.Version == 0 {
 		return errors.New("configuration version must be positive")
 	}
-	fields := make([]any, 0, 2)
+	next.Endpoints = maps.Clone(next.Endpoints)
+	if len(next.Endpoints) == 0 {
+		next.Endpoints = nil
+	}
+	fields := make([]any, 0, 2+2*len(next.Endpoints))
 	if next.Global != nil {
 		global := *next.Global
 		if err := validateLimit(global); err != nil {
@@ -118,6 +124,15 @@ func (l *Limiter) Update(ctx context.Context, next Rules) error {
 		}
 		next.Global = &global
 		fields = append(fields, "global", global.Concurrent)
+	}
+	for endpoint, policy := range next.Endpoints {
+		if endpoint == "" {
+			return errors.New("endpoint name must not be empty")
+		}
+		if err := validateLimit(policy); err != nil {
+			return fmt.Errorf("endpoint %q: %w", endpoint, err)
+		}
+		fields = append(fields, endpointField(endpoint), policy.Concurrent)
 	}
 	data, err := json.Marshal(next)
 	if err != nil {
@@ -142,7 +157,7 @@ func (l *Limiter) commandContext(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, l.timeout)
 }
 
-// Allow reserves one slot in the global Redis limit.
+// Allow atomically reserves the matching Redis limits.
 func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Context, admission.Done, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

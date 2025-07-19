@@ -95,3 +95,22 @@ func TestRedisConcurrentInstancesShareOneCeiling(t *testing.T) {
 		t.Fatalf("admitted %d, want 3", got)
 	}
 }
+
+func TestRedisNewRouteRuleAppliesWithoutLocalRefresh(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	ctx := context.Background()
+	if err := a.Update(ctx, ratelimit.RedisRules{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, before := admit(t, b, "/added")
+	before(ratelimit.Success)
+	if err := a.Update(ctx, ratelimit.RedisRules{
+		Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/added": {Concurrent: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admit(t, a, "/added")
+	expectDenied(t, b, "/added", ratelimit.ErrLimited)
+}

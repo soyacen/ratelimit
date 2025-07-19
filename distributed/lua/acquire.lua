@@ -5,7 +5,7 @@ local existing = redis.call('GET', KEYS[4])
 if existing then return {tonumber(existing), version} end
 
 local global_rule = redis.call('HGET', KEYS[1], 'global')
-local endpoint_rule = false
+local endpoint_rule = redis.call('HGET', KEYS[1], ARGV[4])
 local global = tonumber(global_rule)
 local endpoint = tonumber(endpoint_rule)
 if (global_rule and not global) or (endpoint_rule and not endpoint) then
