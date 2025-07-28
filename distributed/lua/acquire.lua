@@ -1,5 +1,10 @@
 local version = redis.call('HGET', KEYS[1], 'version')
 if not version then return {-2, ''} end
+local seen = ARGV[3]
+if #version < #seen or (#version == #seen and version < seen) then
+  return {-2, version}
+end
+
 -- Keep the first grant unchanged if a client retries an ambiguous response.
 local existing = redis.call('GET', KEYS[4])
 if existing then return {tonumber(existing), version} end

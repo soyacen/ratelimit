@@ -11,6 +11,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/soyacen/ratelimit"
+	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/distributed"
 )
 
@@ -113,4 +114,61 @@ func TestRedisNewRouteRuleAppliesWithoutLocalRefresh(t *testing.T) {
 	}
 	admit(t, a, "/added")
 	expectDenied(t, b, "/added", ratelimit.ErrLimited)
+}
+
+func TestRedisAuthoritativeLimitsAndAtomicScopes(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	expectDenied(t, b, "/orders", ratelimit.ErrUnavailable)
+	rules := ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2},
+		Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1}},
+	}
+	if err := a.Update(context.Background(), rules); err != nil {
+		t.Fatal(err)
+	}
+	_, first := admit(t, a, "/orders")
+	expectDenied(t, b, "/orders", ratelimit.ErrLimited)
+	_, second := admit(t, b, "/other")
+	expectDenied(t, a, "/other", ratelimit.ErrLimited)
+
+	rules.Version, rules.Global = 2, &ratelimit.RedisLimit{Concurrent: 1}
+	if err := a.Update(context.Background(), rules); err != nil {
+		t.Fatal(err)
+	}
+	first(ratelimit.Success)
+	expectDenied(t, b, "/other", ratelimit.ErrLimited)
+	second(ratelimit.Success)
+	_, complete := admit(t, b, "/other")
+	complete(ratelimit.Success)
+	rules.Version = 1
+	stale := newLimiter(t, server.Addr())
+	if err := stale.Update(context.Background(), rules); !errors.Is(err, config.ErrStaleVersion) {
+		t.Fatalf("Redis did not fence a stale writer: %v", err)
+	}
+}
+
+func TestRedisRuleUpdateIsIdempotentAndRejectsConflict(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	rules := ratelimit.RedisRules{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1}}
+	if err := a.Update(t.Context(), rules); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Update(t.Context(), rules); err != nil {
+		t.Fatalf("retry of identical rules: %v", err)
+	}
+	for _, invalid := range []ratelimit.RedisRules{
+		{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2}},
+		{Version: 2, Global: &ratelimit.RedisLimit{Concurrent: 0}},
+		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"": {Concurrent: 1}}},
+	} {
+		if err := b.Update(t.Context(), invalid); err == nil {
+			t.Fatalf("accepted conflicting or invalid rules: %+v", invalid)
+		}
+	}
+	admit(t, b, "/orders")
+	expectDenied(t, a, "/other", ratelimit.ErrLimited)
 }

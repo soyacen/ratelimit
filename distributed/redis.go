@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
 )
 
@@ -62,6 +64,8 @@ type Limiter struct {
 	prefix  string
 	ttl     time.Duration
 	timeout time.Duration
+
+	seen atomic.Uint64
 }
 
 type lease struct {
@@ -107,10 +111,11 @@ func validateLimit(limit Limit) error {
 	return nil
 }
 
-// Update publishes a full snapshot. Replicas read it atomically.
+// Update publishes a full snapshot. Stale writes and conflicting revisions
+// are refused. A rollback publishes the previous settings at a new version.
 func (l *Limiter) Update(ctx context.Context, next Rules) error {
-	if next.Version == 0 {
-		return errors.New("configuration version must be positive")
+	if err := config.CheckVersion(l.seen.Load(), next.Version); err != nil {
+		return err
 	}
 	next.Endpoints = maps.Clone(next.Endpoints)
 	if len(next.Endpoints) == 0 {
@@ -147,9 +152,22 @@ func (l *Limiter) Update(ctx context.Context, next Rules) error {
 	}
 	switch code {
 	case 1:
+		l.observe(next.Version)
 		return nil
+	case -1:
+		return config.ErrStaleVersion
+	case -2:
+		return errors.New("different Redis rules require a new configuration version")
 	default:
 		return fmt.Errorf("invalid Redis publish result %d", code)
+	}
+}
+
+func (l *Limiter) observe(version uint64) {
+	for last := l.seen.Load(); version > last; last = l.seen.Load() {
+		if l.seen.CompareAndSwap(last, version) {
+			return
+		}
 	}
 }
 
@@ -163,12 +181,15 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 		return nil, nil, err
 	}
 	endpoint := req.Endpoint
-	grant, _, err := l.acquire(ctx, endpoint)
+	grant, version, err := l.acquire(ctx, endpoint)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
 		return nil, nil, fmt.Errorf("%w: %w", admission.ErrUnavailable, err)
+	}
+	if grant.mask >= -1 {
+		l.observe(version)
 	}
 	if grant.mask == -2 {
 		return nil, nil, fmt.Errorf("%w: Redis configuration is missing or stale", admission.ErrUnavailable)
@@ -190,7 +211,7 @@ func (l *Limiter) acquire(ctx context.Context, endpoint string) (lease, uint64, 
 	defer cancel()
 	values, err := acquireScript.Run(op, l.client,
 		[]string{l.prefix + "rules", grant.global, grant.endpoint, grant.permit},
-		id, l.ttl.Milliseconds(), "0", field).Slice()
+		id, l.ttl.Milliseconds(), strconv.FormatUint(l.seen.Load(), 10), field).Slice()
 	if err != nil {
 		return grant, 0, err
 	}
