@@ -3,6 +3,7 @@ package distributed_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -171,4 +172,40 @@ func TestRedisRuleUpdateIsIdempotentAndRejectsConflict(t *testing.T) {
 	}
 	admit(t, b, "/orders")
 	expectDenied(t, a, "/other", ratelimit.ErrLimited)
+}
+
+func TestRedisRenewsAndCancelsOnLostLease(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	if err := a.Update(context.Background(), ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, done := admit(t, a, "/slow")
+	timer := time.NewTimer(950 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		t.Fatalf("slow request lost its lease: %v", context.Cause(ctx))
+	case <-timer.C:
+	}
+	expectDenied(t, b, "/other", ratelimit.ErrLimited)
+	for _, key := range server.Keys() {
+		if strings.Contains(key, ":permit:") {
+			server.Del(key)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		if !errors.Is(context.Cause(ctx), ratelimit.ErrLeaseLost) {
+			t.Fatalf("unexpected cancellation cause: %v", context.Cause(ctx))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lease loss did not cancel the handler")
+	}
+	done(ratelimit.Canceled)
+	_, complete := admit(t, b, "/other")
+	complete(ratelimit.Success)
 }

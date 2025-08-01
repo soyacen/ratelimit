@@ -63,8 +63,6 @@ func TestMiddlewareMapsAdmissionErrors(t *testing.T) {
 	}
 }
 
-var errLeaseLost = errors.New("lease lost")
-
 type handlerContextKey struct{}
 
 func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
@@ -102,8 +100,8 @@ func TestHTTPCompletionOutcomeAndContext(t *testing.T) {
 						t.Fatal("handler did not receive the limiter context")
 					}
 					if tt.cancel {
-						cancel(errLeaseLost)
-						if !errors.Is(context.Cause(r.Context()), errLeaseLost) {
+						cancel(ratelimit.ErrLeaseLost)
+						if !errors.Is(context.Cause(r.Context()), ratelimit.ErrLeaseLost) {
 							t.Fatal("handler context did not receive lease cancellation")
 						}
 					}
@@ -172,8 +170,8 @@ func TestGRPCCompletionOutcomeAndContext(t *testing.T) {
 						t.Fatal("handler did not receive the limiter context and the RPC input")
 					}
 					if tt.cancel {
-						cancel(errLeaseLost)
-						if !errors.Is(context.Cause(ctx), errLeaseLost) {
+						cancel(ratelimit.ErrLeaseLost)
+						if !errors.Is(context.Cause(ctx), ratelimit.ErrLeaseLost) {
 							t.Fatal("handler context did not receive lease cancellation")
 						}
 					}

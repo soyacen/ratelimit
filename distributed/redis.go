@@ -25,12 +25,16 @@ var updateSource string
 //go:embed lua/acquire.lua
 var acquireSource string
 
+//go:embed lua/renew.lua
+var renewSource string
+
 //go:embed lua/release.lua
 var releaseSource string
 
 var (
 	updateScript  = redis.NewScript(updateSource)
 	acquireScript = redis.NewScript(acquireSource)
+	renewScript   = redis.NewScript(renewSource)
 	releaseScript = redis.NewScript(releaseSource)
 )
 
@@ -175,7 +179,7 @@ func (l *Limiter) commandContext(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, l.timeout)
 }
 
-// Allow atomically reserves the matching Redis limits.
+// Allow atomically reserves the matching Redis limits and starts lease renewal.
 func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Context, admission.Done, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
