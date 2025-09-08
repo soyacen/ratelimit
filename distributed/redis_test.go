@@ -209,3 +209,32 @@ func TestRedisRenewsAndCancelsOnLostLease(t *testing.T) {
 	_, complete := admit(t, b, "/other")
 	complete(ratelimit.Success)
 }
+
+func TestRedisCanceledHandlerKeepsSlotUntilCompletion(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	if err := a.Update(t.Context(), ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handler, done, err := a.Allow(ctx, ratelimit.Request{Endpoint: "/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done(ratelimit.Canceled)
+	cancel()
+	if !errors.Is(handler.Err(), context.Canceled) {
+		t.Fatalf("handler context error = %v", handler.Err())
+	}
+	expectDenied(t, b, "/other", ratelimit.ErrLimited)
+	done(ratelimit.Canceled)
+	admit(t, b, "/other")
+
+	if _, _, err := a.Allow(ctx, ratelimit.Request{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled request returned %v", err)
+	}
+}

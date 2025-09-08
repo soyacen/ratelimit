@@ -12,7 +12,7 @@ func (l *Limiter) start(ctx context.Context, grant lease) (context.Context, admi
 		return ctx, nil, nil
 	}
 	handler, cancel := context.WithCancelCause(ctx)
-	worker, stop := context.WithCancel(ctx)
+	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -66,7 +66,7 @@ func (l *Limiter) leaseDeadline(start time.Time) time.Time {
 }
 
 func (l *Limiter) release(ctx context.Context, grant lease) {
-	op, cancel := l.commandContext(ctx)
+	op, cancel := l.commandContext(context.WithoutCancel(ctx))
 	defer cancel()
 	_ = releaseScript.Run(op, l.client, []string{grant.permit, grant.global, grant.endpoint}, grant.id).Err()
 }

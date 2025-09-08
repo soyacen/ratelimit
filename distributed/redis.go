@@ -187,6 +187,7 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 	endpoint := req.Endpoint
 	grant, version, err := l.acquire(ctx, endpoint)
 	if err != nil {
+		l.release(ctx, grant)
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
@@ -200,6 +201,15 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 	}
 	if grant.mask == -1 {
 		return nil, nil, admission.Limited("Redis concurrency")
+	}
+	if ctx.Err() != nil || (grant.mask > 0 && !time.Now().Before(l.leaseDeadline(grant.start))) {
+		if grant.mask > 0 {
+			l.release(ctx, grant)
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, fmt.Errorf("%w: %w", admission.ErrUnavailable, ErrLeaseLost)
 	}
 	return l.start(ctx, grant)
 }
