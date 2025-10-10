@@ -87,14 +87,29 @@ func New(cfg Config) (*Limiter, error) {
 	if cfg.Client == nil || cfg.Namespace == "" {
 		return nil, errors.New("Redis Client and Namespace are required")
 	}
+	switch client := cfg.Client.(type) {
+	case *redis.Client:
+		if client == nil || !client.Options().ContextTimeoutEnabled {
+			return nil, errors.New("Redis client requires ContextTimeoutEnabled")
+		}
+	case *redis.ClusterClient:
+		if client == nil || !client.Options().ContextTimeoutEnabled {
+			return nil, errors.New("Redis cluster client requires ContextTimeoutEnabled")
+		}
+	case *redis.Ring:
+		if client == nil || !client.Options().ContextTimeoutEnabled {
+			return nil, errors.New("Redis ring client requires ContextTimeoutEnabled")
+		}
+	}
 	if cfg.LeaseTTL == 0 {
 		cfg.LeaseTTL = 30 * time.Second
 	}
 	if cfg.CommandTimeout == 0 {
 		cfg.CommandTimeout = 100 * time.Millisecond
 	}
-	if cfg.LeaseTTL <= 0 || cfg.CommandTimeout <= 0 {
-		return nil, errors.New("lease TTL and command timeout must be positive")
+	if cfg.LeaseTTL%time.Millisecond != 0 || cfg.CommandTimeout < time.Millisecond ||
+		cfg.LeaseTTL/3 <= cfg.CommandTimeout {
+		return nil, errors.New("lease TTL must be in whole milliseconds and longer than three command timeouts")
 	}
 	// Every key for a service shares the same Redis Cluster hash slot.
 	return &Limiter{

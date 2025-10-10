@@ -42,7 +42,7 @@ func (l *Limiter) renew(ctx context.Context, grant lease, cancel context.CancelC
 		if !start.Before(deadline) {
 			break
 		}
-		op, stop := l.commandContext(ctx)
+		op, stop := context.WithDeadline(ctx, minTime(deadline, start.Add(l.timeout)))
 		code, err := renewScript.Run(op, l.client,
 			[]string{grant.permit, grant.global, grant.endpoint},
 			grant.id, l.ttl.Milliseconds(), grant.mask).Int()
@@ -50,8 +50,12 @@ func (l *Limiter) renew(ctx context.Context, grant lease, cancel context.CancelC
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil || code != 1 || !time.Now().Before(deadline) {
+		if !time.Now().Before(deadline) || (err == nil && code != 1) {
 			break
+		}
+		if err != nil {
+			timer.Reset(min(time.Until(deadline), delay/4))
+			continue
 		}
 		deadline = l.leaseDeadline(start)
 		timer.Reset(max(0, time.Until(start.Add(delay))))
@@ -63,6 +67,13 @@ func (l *Limiter) leaseDeadline(start time.Time) time.Time {
 	// Redis stores expiry in milliseconds. Round conservatively before
 	// passing the last confirmed deadline to the handler.
 	return start.Add(l.ttl - time.Millisecond)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 func (l *Limiter) release(ctx context.Context, grant lease) {
