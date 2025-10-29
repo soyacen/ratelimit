@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,12 +41,16 @@ var (
 	releaseScript = redis.NewScript(releaseSource)
 )
 
+var errInvalidAdmission = errors.New("invalid Redis admission response")
+
 // ErrLeaseLost is the cancellation cause when a handler no longer has a confirmed lease.
 var ErrLeaseLost = errors.New("Redis concurrency lease lost")
 
-// Limit is a cluster concurrency ceiling.
+// Limit is a cluster concurrency ceiling. A positive Fallback enables
+// degradation to that process-local concurrency ceiling during an outage.
 type Limit struct {
 	Concurrent int
+	Fallback   int
 }
 
 // Rules is a complete versioned snapshot. A nil Global disables the global cap.
@@ -60,6 +67,12 @@ type Config struct {
 	Namespace      string
 	LeaseTTL       time.Duration
 	CommandTimeout time.Duration
+	FallbackMaxAge time.Duration
+}
+
+type snapshot struct {
+	rules Rules
+	at    time.Time
 }
 
 // Limiter reserves each request in Redis for its complete handler lifetime.
@@ -68,8 +81,15 @@ type Limiter struct {
 	prefix  string
 	ttl     time.Duration
 	timeout time.Duration
+	maxAge  time.Duration
 
-	seen atomic.Uint64
+	seen    atomic.Uint64
+	cache   atomic.Pointer[snapshot]
+	loading atomic.Bool
+
+	mu        sync.Mutex
+	inFlight  int
+	endpoints map[string]int
 }
 
 type lease struct {
@@ -107,14 +127,21 @@ func New(cfg Config) (*Limiter, error) {
 	if cfg.CommandTimeout == 0 {
 		cfg.CommandTimeout = 100 * time.Millisecond
 	}
+	if cfg.FallbackMaxAge == 0 {
+		cfg.FallbackMaxAge = 30 * time.Second
+	}
 	if cfg.LeaseTTL%time.Millisecond != 0 || cfg.CommandTimeout < time.Millisecond ||
 		cfg.LeaseTTL/3 <= cfg.CommandTimeout {
 		return nil, errors.New("lease TTL must be in whole milliseconds and longer than three command timeouts")
 	}
+	if cfg.FallbackMaxAge < 0 {
+		return nil, errors.New("fallback snapshot maximum age must be positive")
+	}
 	// Every key for a service shares the same Redis Cluster hash slot.
 	return &Limiter{
 		client: cfg.Client, prefix: fmt.Sprintf("ratelimit:{%x}:", sha256.Sum256([]byte(cfg.Namespace))),
-		ttl: cfg.LeaseTTL, timeout: cfg.CommandTimeout,
+		ttl: cfg.LeaseTTL, timeout: cfg.CommandTimeout, maxAge: cfg.FallbackMaxAge,
+		endpoints: make(map[string]int),
 	}, nil
 }
 
@@ -124,8 +151,8 @@ func endpointField(endpoint string) string {
 
 func validateLimit(limit Limit) error {
 	// Lua numbers are doubles. Allow only exactly representable counts.
-	if limit.Concurrent < 1 || int64(limit.Concurrent) > 1<<53-1 {
-		return errors.New("Concurrent must be between 1 and 2^53-1")
+	if limit.Concurrent < 1 || int64(limit.Concurrent) > 1<<53-1 || limit.Fallback < 0 {
+		return errors.New("Concurrent must be between 1 and 2^53-1 and Fallback must be nonnegative")
 	}
 	return nil
 }
@@ -171,7 +198,7 @@ func (l *Limiter) Update(ctx context.Context, next Rules) error {
 	}
 	switch code {
 	case 1:
-		l.observe(next.Version)
+		l.saveSnapshot(next)
 		return nil
 	case -1:
 		return config.ErrStaleVersion
@@ -182,11 +209,56 @@ func (l *Limiter) Update(ctx context.Context, next Rules) error {
 	}
 }
 
+// Refresh loads the current rules for local fallback. Healthy admissions always
+// evaluate the rules directly in Redis.
+func (l *Limiter) Refresh(ctx context.Context) error {
+	op, cancel := l.commandContext(ctx)
+	defer cancel()
+	data, err := l.client.HGet(op, l.prefix+"rules", "snapshot").Bytes()
+	if err != nil {
+		return fmt.Errorf("read Redis limiter configuration: %w", err)
+	}
+	var current Rules
+	if err := json.Unmarshal(data, &current); err != nil {
+		return err
+	}
+	if err := config.CheckVersion(l.seen.Load(), current.Version); err != nil {
+		return err
+	}
+	l.saveSnapshot(current)
+	return nil
+}
+
 func (l *Limiter) observe(version uint64) {
 	for last := l.seen.Load(); version > last; last = l.seen.Load() {
 		if l.seen.CompareAndSwap(last, version) {
 			return
 		}
+	}
+}
+
+func (l *Limiter) saveSnapshot(rules Rules) {
+	l.observe(rules.Version)
+	next := &snapshot{rules: rules, at: time.Now()}
+	for current := l.cache.Load(); rules.Version >= l.seen.Load(); current = l.cache.Load() {
+		if current != nil && (current.rules.Version > rules.Version || current.at.After(next.at)) {
+			return
+		}
+		if l.cache.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+func (l *Limiter) refreshIfNeeded(ctx context.Context, version uint64) {
+	l.observe(version)
+	s := l.cache.Load()
+	if s != nil && s.rules.Version >= version && time.Since(s.at) < l.maxAge/2 {
+		return
+	}
+	if l.loading.CompareAndSwap(false, true) {
+		defer l.loading.Store(false)
+		_ = l.Refresh(ctx)
 	}
 }
 
@@ -203,13 +275,24 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 	grant, version, err := l.acquire(ctx, endpoint)
 	if err != nil {
 		l.release(ctx, grant)
+		if ctx.Err() == nil && (isOutage(err) || err == errInvalidAdmission) {
+			enabled, available := l.reserveFallback(endpoint)
+			if enabled && available {
+				return ctx, admission.Once(func(admission.Result) {
+					l.track(endpoint, -1)
+				}), nil
+			}
+			if enabled {
+				return nil, nil, admission.Limited("Redis fallback concurrency")
+			}
+		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
 		return nil, nil, fmt.Errorf("%w: %w", admission.ErrUnavailable, err)
 	}
 	if grant.mask >= -1 {
-		l.observe(version)
+		l.refreshIfNeeded(ctx, version)
 	}
 	if grant.mask == -2 {
 		return nil, nil, fmt.Errorf("%w: Redis configuration is missing or stale", admission.ErrUnavailable)
@@ -226,7 +309,7 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 		}
 		return nil, nil, fmt.Errorf("%w: %w", admission.ErrUnavailable, ErrLeaseLost)
 	}
-	return l.start(ctx, grant)
+	return l.start(ctx, endpoint, grant)
 }
 
 func (l *Limiter) acquire(ctx context.Context, endpoint string) (lease, uint64, error) {
@@ -245,7 +328,7 @@ func (l *Limiter) acquire(ctx context.Context, endpoint string) (lease, uint64, 
 		return grant, 0, err
 	}
 	if len(values) != 2 {
-		return grant, 0, errors.New("invalid Redis admission response")
+		return grant, 0, errInvalidAdmission
 	}
 	var ok bool
 	grant.mask, ok = values[0].(int64)
@@ -264,4 +347,48 @@ func (l *Limiter) acquire(ctx context.Context, endpoint string) (lease, uint64, 
 		return grant, 0, errors.New("invalid Redis configuration version")
 	}
 	return grant, number, nil
+}
+
+func (l *Limiter) track(endpoint string, delta int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.inFlight += delta
+	l.endpoints[endpoint] += delta
+	if l.endpoints[endpoint] == 0 {
+		delete(l.endpoints, endpoint)
+	}
+}
+
+func (l *Limiter) reserveFallback(endpoint string) (enabled, available bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	snapshot := l.cache.Load()
+	if snapshot == nil || time.Since(snapshot.at) >= l.maxAge {
+		return false, false
+	}
+	global := snapshot.rules.Global
+	route, hasRoute := snapshot.rules.Endpoints[endpoint]
+	if (global == nil && !hasRoute) || (global != nil && global.Fallback == 0) || (hasRoute && route.Fallback == 0) {
+		return false, false
+	}
+	if (global != nil && l.inFlight >= global.Fallback) || (hasRoute && l.endpoints[endpoint] >= route.Fallback) {
+		return true, false
+	}
+	l.inFlight++
+	l.endpoints[endpoint]++
+	return true, true
+}
+
+func isOutage(err error) bool {
+	var network net.Error
+	if errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, redis.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	for _, reason := range []string{"LOADING", "CLUSTERDOWN", "MASTERDOWN", "READONLY", "TRYAGAIN"} {
+		if redis.HasErrorPrefix(err, reason) {
+			return true
+		}
+	}
+	return false
 }

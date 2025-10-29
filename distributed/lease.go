@@ -7,9 +7,12 @@ import (
 	"github.com/soyacen/ratelimit/internal/admission"
 )
 
-func (l *Limiter) start(ctx context.Context, grant lease) (context.Context, admission.Done, error) {
+func (l *Limiter) start(ctx context.Context, endpoint string, grant lease) (context.Context, admission.Done, error) {
+	l.track(endpoint, 1)
 	if grant.mask == 0 {
-		return ctx, nil, nil
+		return ctx, admission.Once(func(admission.Result) {
+			l.track(endpoint, -1)
+		}), nil
 	}
 	handler, cancel := context.WithCancelCause(ctx)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
@@ -19,6 +22,7 @@ func (l *Limiter) start(ctx context.Context, grant lease) (context.Context, admi
 		l.renew(worker, grant, cancel)
 	}()
 	complete := admission.Once(func(admission.Result) {
+		defer l.track(endpoint, -1)
 		stop()
 		cancel(nil)
 		<-done

@@ -39,9 +39,6 @@ func admit(t *testing.T, l *distributed.Limiter, endpoint string) (context.Conte
 	if err != nil {
 		t.Fatalf("admit %q: %v", endpoint, err)
 	}
-	if done == nil {
-		done = func(ratelimit.Result) {}
-	}
 	t.Cleanup(func() { done(ratelimit.Success) })
 	return ctx, done
 }
@@ -165,6 +162,7 @@ func TestRedisRuleUpdateIsIdempotentAndRejectsConflict(t *testing.T) {
 		{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2}},
 		{Version: 2, Global: &ratelimit.RedisLimit{Concurrent: 0}},
 		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"": {Concurrent: 1}}},
+		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1, Fallback: -1}}},
 	} {
 		if err := b.Update(t.Context(), invalid); err == nil {
 			t.Fatalf("accepted conflicting or invalid rules: %+v", invalid)
@@ -237,4 +235,21 @@ func TestRedisCanceledHandlerKeepsSlotUntilCompletion(t *testing.T) {
 	if _, _, err := a.Allow(ctx, ratelimit.Request{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request returned %v", err)
 	}
+}
+
+func TestRedisFallbackRequiresEveryMatchingRuleToOptIn(t *testing.T) {
+	server := miniredis.RunT(t)
+	l := newLimiter(t, server.Addr())
+	if err := l.Update(context.Background(), ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2, Fallback: 1},
+		Endpoints: map[string]ratelimit.RedisLimit{"/strict": {Concurrent: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	expectDenied(t, l, "/strict", ratelimit.ErrUnavailable)
+	_, done := admit(t, l, "/fallback")
+	expectDenied(t, l, "/fallback", ratelimit.ErrLimited)
+	done(ratelimit.Success)
+	admit(t, l, "/fallback")
 }

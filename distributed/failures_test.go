@@ -39,8 +39,14 @@ func hookedLimiter(t *testing.T, process redis.ProcessHook) *Limiter {
 	if err != nil {
 		t.Fatal(err)
 	}
+	l.saveSnapshot(Rules{Version: 1, Global: &Limit{Concurrent: 1, Fallback: 1}})
 	return l
 }
+
+type serverError string
+
+func (e serverError) Error() string { return string(e) }
+func (serverError) RedisError()     {}
 
 func TestCanceledRedisAdmissionCleansUpLateGrant(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
@@ -87,6 +93,7 @@ func TestRedisConstructorRejectsInvalidLeaseConfiguration(t *testing.T) {
 		{"lease too short", Config{Client: client, Namespace: "orders", LeaseTTL: 250 * time.Millisecond}},
 		{"fractional milliseconds", Config{Client: client, Namespace: "orders", LeaseTTL: time.Second + time.Nanosecond}},
 		{"negative timeout", Config{Client: client, Namespace: "orders", CommandTimeout: -time.Millisecond}},
+		{"negative fallback age", Config{Client: client, Namespace: "orders", FallbackMaxAge: -time.Second}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			l, err := New(tt.config)
@@ -153,6 +160,41 @@ func TestRedisRenewalRetriesTransientErrors(t *testing.T) {
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("handler was not canceled after the lease deadline")
+			}
+		})
+	}
+}
+
+func TestRedisBackendErrorOnlyUsesFreshFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		failure error
+		expired bool
+		want    error
+	}{
+		{"protocol error", serverError("CROSSSLOT keys do not hash to the same slot"), false, admission.ErrUnavailable},
+		{"cluster temporarily down", serverError("CLUSTERDOWN The cluster is down"), false, nil},
+		{"expired fallback configuration", io.EOF, true, admission.ErrUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			l := hookedLimiter(t, func(_ context.Context, cmd redis.Cmder) error {
+				if cmd.Args()[1] == releaseScript.Hash() {
+					return nil
+				}
+				return tt.failure
+			})
+			if tt.expired {
+				l.cache.Store(&snapshot{
+					rules: Rules{Version: 1, Global: &Limit{Concurrent: 1, Fallback: 1}},
+					at:    time.Now().Add(-l.maxAge),
+				})
+			}
+			_, done, err := l.Allow(t.Context(), admission.Request{})
+			if done != nil {
+				done(admission.Success)
+			}
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("admission error = %v, want %v", err, tt.want)
 			}
 		})
 	}
