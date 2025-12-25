@@ -91,7 +91,16 @@ func (m cpuCgroupMount) cores(group string) float64 {
 	if !ok || !filepath.IsLocal(rel) {
 		return 0
 	}
-	return readCPUQuota(filepath.Join(m.path, rel), m.unified)
+	var limit float64
+	for dir := filepath.Join(m.path, rel); ; dir = filepath.Dir(dir) {
+		// Ancestors can constrain a group that has no limit of its own.
+		if cores := readCPUQuota(dir, m.unified); cores > 0 && (limit == 0 || cores < limit) {
+			limit = cores
+		}
+		if dir == m.path {
+			return limit
+		}
+	}
 }
 
 func readCPUQuota(dir string, unified bool) float64 {

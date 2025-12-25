@@ -42,6 +42,7 @@ func collectCPU() {
 	haveBaseline := err == nil
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var previousCapacity float64
 	for range ticker.C {
 		percent, err := current.Percent(0)
 		if err != nil || !haveBaseline {
@@ -54,9 +55,10 @@ func collectCPU() {
 		}
 		usage := normalizeCPU(percent, capacity)
 		now := time.Now()
-		if previous := cpu.Load(); previous != nil && now.Sub(previous.at) <= time.Second {
+		if previous := cpu.Load(); previous != nil && capacity == previousCapacity && now.Sub(previous.at) <= time.Second {
 			usage = previous.usage*0.95 + usage*0.05
 		}
+		previousCapacity = capacity
 		cpu.Store(&cpuSample{usage: usage, at: now})
 	}
 }

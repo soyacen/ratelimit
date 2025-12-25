@@ -26,6 +26,31 @@ func TestCPUQuota(t *testing.T) {
 			want:   0.5,
 		},
 		{
+			name:   "cgroup v2 parent limit and mounted subtree",
+			groups: "0::/workloads/pod/app\n",
+			mounts: "30 25 0:26 /workloads $ROOT/unified\\040mount ro - cgroup2 cgroup rw\n" +
+				"31 25 0:26 /work $ROOT/other ro - cgroup2 cgroup rw\n",
+			files: map[string]string{
+				"unified mount/pod/app/cpu.max": "100000 100000\n",
+				"unified mount/pod/cpu.max":     "75000 100000\n",
+				"unified mount/cpu.max":         "max 100000\n",
+				"other/cpu.max":                 "10000 100000\n",
+			},
+			want: 0.75,
+		},
+		{
+			name:   "cgroup v1 CPU controller on hybrid host",
+			groups: "0::/pod/app\n4:cpu,cpuacct:/pod/app\n",
+			mounts: "30 25 0:26 / $ROOT/unified ro - cgroup2 cgroup rw\n" +
+				"31 25 0:27 /pod $ROOT/cpu ro - cgroup cgroup rw,cpu,cpuacct\n",
+			files: map[string]string{
+				"cpu/app/cpu.cfs_quota_us": "-1\n",
+				"cpu/cpu.cfs_quota_us":     "75000\n",
+				"cpu/cpu.cfs_period_us":    "50000\n",
+			},
+			want: 1.5,
+		},
+		{
 			name:   "unlimited and invalid quotas",
 			groups: "0::/app\n",
 			mounts: "30 25 0:26 / $ROOT/unified ro - cgroup2 cgroup rw\n",
@@ -49,6 +74,12 @@ func TestCPUQuotaNormalizesFractionalAndUpdatedLimits(t *testing.T) {
 		map[string]string{"unified/cpu.max": "50000 100000\n"})
 	if got := normalizeCPU(40, quota.cores()); math.Abs(got-0.8) > 1e-12 {
 		t.Fatalf("400m of a 500m CPU quota = %g, want 0.8", got)
+	}
+	if err := os.WriteFile(filepath.Join(quota.mounts[0].path, "cpu.max"), []byte("100000 100000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := normalizeCPU(40, quota.cores()); math.Abs(got-0.4) > 1e-12 {
+		t.Fatalf("400m of an updated 1 CPU quota = %g, want 0.4", got)
 	}
 	if got := normalizeCPU(110, quota.cores()); got != 1 {
 		t.Fatalf("CPU utilization above quota = %g, want 1", got)
