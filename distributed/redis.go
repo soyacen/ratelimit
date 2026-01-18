@@ -41,8 +41,6 @@ var (
 	releaseScript = redis.NewScript(releaseSource)
 )
 
-var errInvalidAdmission = errors.New("invalid Redis admission response")
-
 // ErrLeaseLost is the cancellation cause when a handler no longer has a confirmed lease.
 var ErrLeaseLost = errors.New("Redis concurrency lease lost")
 
@@ -275,7 +273,7 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 	grant, version, err := l.acquire(ctx, endpoint)
 	if err != nil {
 		l.release(ctx, grant)
-		if ctx.Err() == nil && (isOutage(err) || err == errInvalidAdmission) {
+		if ctx.Err() == nil && isOutage(err) {
 			enabled, available := l.reserveFallback(endpoint)
 			if enabled && available {
 				return ctx, admission.Once(func(admission.Result) {
@@ -328,7 +326,7 @@ func (l *Limiter) acquire(ctx context.Context, endpoint string) (lease, uint64, 
 		return grant, 0, err
 	}
 	if len(values) != 2 {
-		return grant, 0, errInvalidAdmission
+		return grant, 0, errors.New("invalid Redis admission response")
 	}
 	var ok bool
 	grant.mask, ok = values[0].(int64)
@@ -363,7 +361,7 @@ func (l *Limiter) reserveFallback(endpoint string) (enabled, available bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	snapshot := l.cache.Load()
-	if snapshot == nil || time.Since(snapshot.at) >= l.maxAge {
+	if snapshot == nil || snapshot.rules.Version != l.seen.Load() || time.Since(snapshot.at) >= l.maxAge {
 		return false, false
 	}
 	global := snapshot.rules.Global

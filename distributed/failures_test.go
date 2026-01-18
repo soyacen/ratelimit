@@ -199,3 +199,37 @@ func TestRedisBackendErrorOnlyUsesFreshFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedRedisAdmissionCannotUseFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		reply []any
+	}{
+		{"truncated", []any{int64(1)}},
+		{"invalid decision", []any{int64(5), "1"}},
+		{"invalid version type", []any{int64(1), int64(1)}},
+		{"invalid version value", []any{int64(1), "unknown"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var released int
+			l := hookedLimiter(t, func(_ context.Context, cmd redis.Cmder) error {
+				switch cmd.Args()[1] {
+				case acquireScript.Hash():
+					cmd.(*redis.Cmd).SetVal(tt.reply)
+				case releaseScript.Hash():
+					released++
+				default:
+					return fmt.Errorf("unexpected command: %s", cmd.Name())
+				}
+				return nil
+			})
+			_, done, err := l.Allow(t.Context(), admission.Request{})
+			if !errors.Is(err, admission.ErrUnavailable) || done != nil {
+				t.Fatalf("malformed admission returned completion %v and error %v", done != nil, err)
+			}
+			if released != 1 {
+				t.Fatalf("attempted %d cleanups for an uncertain grant, want 1", released)
+			}
+		})
+	}
+}

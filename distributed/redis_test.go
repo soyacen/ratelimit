@@ -253,3 +253,35 @@ func TestRedisFallbackRequiresEveryMatchingRuleToOptIn(t *testing.T) {
 	done(ratelimit.Success)
 	admit(t, l, "/fallback")
 }
+
+func TestRedisObservedRevisionInvalidatesOlderFallbackSnapshot(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	rules := ratelimit.RedisRules{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1, Fallback: 1}}
+	if err := a.Update(t.Context(), rules); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rules.Version, rules.Global.Fallback = 2, 0
+	if err := a.Update(t.Context(), rules); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the authoritative version readable by the admission script, but
+	// prevent the replica from refreshing the serialized fallback snapshot.
+	for _, key := range server.Keys() {
+		if strings.HasSuffix(key, ":rules") {
+			server.HSet(key, "snapshot", "not JSON")
+		}
+	}
+	if err := b.Refresh(t.Context()); err == nil {
+		t.Fatal("invalid serialized snapshot was accepted")
+	}
+	_, done := admit(t, b, "/work")
+	done(ratelimit.Success)
+	server.Close()
+	expectDenied(t, b, "/work", ratelimit.ErrUnavailable)
+}
