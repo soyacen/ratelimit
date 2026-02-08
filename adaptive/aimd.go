@@ -9,6 +9,7 @@ import (
 	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
 	"github.com/soyacen/ratelimit/internal/tokenbucket"
+	"github.com/soyacen/ratelimit/metrics"
 )
 
 // AIMDSettings defines a versioned policy for the shared instance token bucket.
@@ -41,15 +42,16 @@ func DefaultAIMDSettings() AIMDSettings {
 type AIMDConfig struct {
 	Settings AIMDSettings
 	CPUUsage CPUUsage
+	Metrics  *metrics.Recorder
 }
 
 // AIMD owns a shared instance-local token bucket and adjusts its refill rate.
 type AIMD struct {
-	mu       sync.Mutex
-	settings AIMDSettings
-	bucket   *tokenbucket.Bucket
-	sample   CPUUsage
-
+	mu        sync.Mutex
+	settings  AIMDSettings
+	bucket    *tokenbucket.Bucket
+	sample    CPUUsage
+	metrics   *metrics.Recorder
 	next      time.Time
 	qps       float64
 	completed int
@@ -65,7 +67,7 @@ func NewAIMD(cfg AIMDConfig) (*AIMD, error) {
 	if cfg.CPUUsage == nil {
 		cfg.CPUUsage = defaultCPU
 	}
-	l := &AIMD{sample: cfg.CPUUsage}
+	l := &AIMD{sample: cfg.CPUUsage, metrics: cfg.Metrics}
 	if err := l.Update(cfg.Settings); err != nil {
 		return nil, err
 	}
@@ -118,9 +120,10 @@ func (l *AIMD) Allow(ctx context.Context, _ admission.Request) (context.Context,
 	cpu, available := cpuReading(l.sample)
 	now, _, ok := l.take(cpu, available)
 	if !ok {
+		l.metrics.Decision(ctx, "aimd", "rate")
 		return nil, nil, admission.Limited("AIMD rate")
 	}
-	return ctx, admission.Once(func(result admission.Result) {
+	return ctx, admission.Track(ctx, l.metrics, "aimd", "allowed", func(result admission.Result) {
 		l.observe(now, result)
 	}), nil
 }

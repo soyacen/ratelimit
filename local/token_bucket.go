@@ -13,6 +13,7 @@ import (
 	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
 	"github.com/soyacen/ratelimit/internal/tokenbucket"
+	"github.com/soyacen/ratelimit/metrics"
 )
 
 // Rate defines the token bucket refill rate and maximum burst.
@@ -27,7 +28,8 @@ type Rules struct {
 
 // Config holds the initial rules and optional telemetry.
 type Config struct {
-	Rules Rules
+	Rules   Rules
+	Metrics *metrics.Recorder
 }
 
 // Limiter groups the global and per-endpoint buckets in one instance.
@@ -36,11 +38,12 @@ type Limiter struct {
 	rules     Rules
 	global    *tokenbucket.Bucket
 	endpoints map[string]*tokenbucket.Bucket
+	metrics   *metrics.Recorder
 }
 
 // New constructs a local limiter from a validated snapshot.
 func New(cfg Config) (*Limiter, error) {
-	l := &Limiter{}
+	l := &Limiter{metrics: cfg.Metrics}
 	if err := l.Update(cfg.Rules); err != nil {
 		return nil, err
 	}
@@ -110,9 +113,10 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 		return nil, nil, err
 	}
 	if reason := l.take(req.Endpoint); reason != "" {
+		l.metrics.Decision(ctx, "local", reason)
 		return nil, nil, admission.Limited(reason)
 	}
-	return ctx, nil, nil
+	return ctx, admission.Track(ctx, l.metrics, "local", "allowed", nil), nil
 }
 
 func (l *Limiter) take(endpoint string) string {

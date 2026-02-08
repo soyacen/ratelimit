@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
+	"github.com/soyacen/ratelimit/metrics"
 )
 
 //go:embed lua/update.lua
@@ -66,6 +67,7 @@ type Config struct {
 	LeaseTTL       time.Duration
 	CommandTimeout time.Duration
 	FallbackMaxAge time.Duration
+	Metrics        *metrics.Recorder
 }
 
 type snapshot struct {
@@ -80,7 +82,7 @@ type Limiter struct {
 	ttl     time.Duration
 	timeout time.Duration
 	maxAge  time.Duration
-
+	metrics *metrics.Recorder
 	seen    atomic.Uint64
 	cache   atomic.Pointer[snapshot]
 	loading atomic.Bool
@@ -139,7 +141,7 @@ func New(cfg Config) (*Limiter, error) {
 	return &Limiter{
 		client: cfg.Client, prefix: fmt.Sprintf("ratelimit:{%x}:", sha256.Sum256([]byte(cfg.Namespace))),
 		ttl: cfg.LeaseTTL, timeout: cfg.CommandTimeout, maxAge: cfg.FallbackMaxAge,
-		endpoints: make(map[string]int),
+		metrics: cfg.Metrics, endpoints: make(map[string]int),
 	}, nil
 }
 
@@ -276,26 +278,30 @@ func (l *Limiter) Allow(ctx context.Context, req admission.Request) (context.Con
 		if ctx.Err() == nil && isOutage(err) {
 			enabled, available := l.reserveFallback(endpoint)
 			if enabled && available {
-				return ctx, admission.Once(func(admission.Result) {
+				return ctx, admission.Track(ctx, l.metrics, "redis", "degraded", func(admission.Result) {
 					l.track(endpoint, -1)
 				}), nil
 			}
 			if enabled {
+				l.metrics.Decision(ctx, "redis", "fallback_concurrency")
 				return nil, nil, admission.Limited("Redis fallback concurrency")
 			}
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
+		l.metrics.Decision(ctx, "redis", "unavailable")
 		return nil, nil, fmt.Errorf("%w: %w", admission.ErrUnavailable, err)
 	}
 	if grant.mask >= -1 {
 		l.refreshIfNeeded(ctx, version)
 	}
 	if grant.mask == -2 {
+		l.metrics.Decision(ctx, "redis", "unavailable")
 		return nil, nil, fmt.Errorf("%w: Redis configuration is missing or stale", admission.ErrUnavailable)
 	}
 	if grant.mask == -1 {
+		l.metrics.Decision(ctx, "redis", "concurrency")
 		return nil, nil, admission.Limited("Redis concurrency")
 	}
 	if ctx.Err() != nil || (grant.mask > 0 && !time.Now().Before(l.leaseDeadline(grant.start))) {

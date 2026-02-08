@@ -21,3 +21,5 @@ Use NewRedis for a concurrency limit shared across instances.
 Redis fallback must be enabled on every matching rule.
 
 Linux CPU sampling accounts for container quotas.
+
+Supply an OpenTelemetry meter to record admission decisions.

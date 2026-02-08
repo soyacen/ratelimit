@@ -10,7 +10,7 @@ import (
 func (l *Limiter) start(ctx context.Context, endpoint string, grant lease) (context.Context, admission.Done, error) {
 	l.track(endpoint, 1)
 	if grant.mask == 0 {
-		return ctx, admission.Once(func(admission.Result) {
+		return ctx, admission.Track(ctx, l.metrics, "redis", "allowed", func(admission.Result) {
 			l.track(endpoint, -1)
 		}), nil
 	}
@@ -21,7 +21,7 @@ func (l *Limiter) start(ctx context.Context, endpoint string, grant lease) (cont
 		defer close(done)
 		l.renew(worker, grant, cancel)
 	}()
-	complete := admission.Once(func(admission.Result) {
+	complete := admission.Track(handler, l.metrics, "redis", "allowed", func(admission.Result) {
 		defer l.track(endpoint, -1)
 		stop()
 		cancel(nil)

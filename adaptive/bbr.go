@@ -9,6 +9,7 @@ import (
 
 	"github.com/soyacen/ratelimit/config"
 	"github.com/soyacen/ratelimit/internal/admission"
+	"github.com/soyacen/ratelimit/metrics"
 )
 
 // The rolling throughput/latency estimate and CPU recovery gate follow the
@@ -37,6 +38,7 @@ func DefaultBBRSettings() BBRSettings {
 type BBRConfig struct {
 	Settings BBRSettings
 	CPUUsage CPUUsage
+	Metrics  *metrics.Recorder
 }
 
 type bbrBucket struct {
@@ -47,11 +49,11 @@ type bbrBucket struct {
 
 // BBR adapts a shared concurrency limit from CPU, throughput and latency.
 type BBR struct {
-	mu       sync.Mutex
-	settings BBRSettings
-	buckets  []bbrBucket
-	sample   CPUUsage
-
+	mu          sync.Mutex
+	settings    BBRSettings
+	buckets     []bbrBucket
+	sample      CPUUsage
+	metrics     *metrics.Recorder
 	origin      time.Time
 	inFlight    int64
 	recoverTill time.Time
@@ -68,7 +70,7 @@ func NewBBR(cfg BBRConfig) (*BBR, error) {
 	if cfg.CPUUsage == nil {
 		cfg.CPUUsage = defaultCPU
 	}
-	l := &BBR{sample: cfg.CPUUsage}
+	l := &BBR{sample: cfg.CPUUsage, metrics: cfg.Metrics}
 	if err := l.Update(cfg.Settings); err != nil {
 		return nil, err
 	}
@@ -109,9 +111,10 @@ func (l *BBR) Allow(ctx context.Context, _ admission.Request) (context.Context, 
 	cpu, available := cpuReading(l.sample)
 	now, _, ok := l.reserve(cpu, available)
 	if !ok {
+		l.metrics.Decision(ctx, "bbr", "concurrency")
 		return nil, nil, admission.Limited("BBR concurrency")
 	}
-	return ctx, admission.Once(func(admission.Result) {
+	return ctx, admission.Track(ctx, l.metrics, "bbr", "allowed", func(admission.Result) {
 		l.complete(now)
 	}), nil
 }
