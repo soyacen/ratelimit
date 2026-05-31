@@ -26,6 +26,9 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	}
 
 	recorder.Decision(ctx, "redis", "degraded")
+	recorder.InFlight(ctx, "redis", 1)
+	recorder.InFlight(ctx, "redis", 1)
+	recorder.InFlight(ctx, "redis", -1)
 	recorder.Duration(ctx, "redis", "success", 250*time.Millisecond)
 
 	var resource metricdata.ResourceMetrics
@@ -64,6 +67,7 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	}
 	redis := attribute.String("ratelimit.limiter", "redis")
 	checkSum("ratelimit.requests", 1, redis, attribute.String("ratelimit.decision", "degraded"))
+	checkSum("ratelimit.inflight", 1, redis)
 
 	duration := instruments["ratelimit.request.duration"]
 	histogram, ok := duration.Data.(metricdata.Histogram[float64])

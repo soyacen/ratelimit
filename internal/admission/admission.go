@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 )
 
 var (
@@ -39,10 +38,4 @@ type Limiter interface {
 
 func Limited(reason string) error {
 	return fmt.Errorf("%w: %s", ErrLimited, reason)
-}
-
-// Once protects resource releases from repeated completion.
-func Once(complete Done) Done {
-	var once sync.Once
-	return func(result Result) { once.Do(func() { complete(result) }) }
 }

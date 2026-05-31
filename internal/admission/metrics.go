@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/soyacen/ratelimit/metrics"
@@ -13,12 +14,17 @@ func Track(ctx context.Context, recorder *metrics.Recorder, limiter, decision st
 		return nil
 	}
 	recorder.Decision(ctx, limiter, decision)
+	recorder.InFlight(ctx, limiter, 1)
 	started := time.Now()
-	return Once(func(result Result) {
-		elapsed := time.Since(started)
-		if complete != nil {
-			complete(result)
-		}
-		recorder.Duration(ctx, limiter, string(result), elapsed)
-	})
+	var once sync.Once
+	return func(result Result) {
+		once.Do(func() {
+			elapsed := time.Since(started)
+			if complete != nil {
+				complete(result)
+			}
+			recorder.InFlight(ctx, limiter, -1)
+			recorder.Duration(ctx, limiter, string(result), elapsed)
+		})
+	}
 }
