@@ -58,13 +58,16 @@ func (l *Limiter) renew(ctx context.Context, grant lease, cancel context.CancelC
 			break
 		}
 		if err != nil {
+			l.metrics.Lease(ctx, "renew_error")
 			timer.Reset(min(time.Until(deadline), delay/4))
 			continue
 		}
+		l.metrics.Lease(ctx, "renewed")
 		deadline = l.leaseDeadline(start)
 		timer.Reset(max(0, time.Until(start.Add(delay))))
 	}
 	cancel(ErrLeaseLost)
+	l.metrics.Lease(ctx, "lost")
 }
 
 func (l *Limiter) leaseDeadline(start time.Time) time.Time {
@@ -83,5 +86,10 @@ func minTime(a, b time.Time) time.Time {
 func (l *Limiter) release(ctx context.Context, grant lease) {
 	op, cancel := l.commandContext(context.WithoutCancel(ctx))
 	defer cancel()
-	_ = releaseScript.Run(op, l.client, []string{grant.permit, grant.global, grant.endpoint}, grant.id).Err()
+	err := releaseScript.Run(op, l.client, []string{grant.permit, grant.global, grant.endpoint}, grant.id).Err()
+	if err != nil {
+		l.metrics.Lease(op, "release_error")
+	} else {
+		l.metrics.Lease(op, "released")
+	}
 }

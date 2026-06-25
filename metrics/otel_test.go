@@ -30,6 +30,8 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	recorder.InFlight(ctx, "redis", 1)
 	recorder.InFlight(ctx, "redis", -1)
 	recorder.Duration(ctx, "redis", "success", 250*time.Millisecond)
+	recorder.Capacity(ctx, "aimd", "requests/s", 600)
+	recorder.Lease(ctx, "renewed")
 
 	var resource metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &resource); err != nil {
@@ -68,6 +70,7 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	redis := attribute.String("ratelimit.limiter", "redis")
 	checkSum("ratelimit.requests", 1, redis, attribute.String("ratelimit.decision", "degraded"))
 	checkSum("ratelimit.inflight", 1, redis)
+	checkSum("ratelimit.redis.lease.events", 1, attribute.String("ratelimit.event", "renewed"))
 
 	duration := instruments["ratelimit.request.duration"]
 	histogram, ok := duration.Data.(metricdata.Histogram[float64])
@@ -80,4 +83,14 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	}
 	checkPoint(latency.Attributes, redis, attribute.String("ratelimit.outcome", "success"))
 
+	capacity := instruments["ratelimit.adaptive.limit"]
+	gauge, ok := capacity.Data.(metricdata.Gauge[float64])
+	if !ok || len(gauge.DataPoints) != 1 {
+		t.Fatalf("expected an adaptive capacity gauge with one point, got %v", capacity.Data)
+	}
+	if got := gauge.DataPoints[0].Value; got != 600 {
+		t.Errorf("capacity = %g, want 600", got)
+	}
+	checkPoint(gauge.DataPoints[0].Attributes,
+		attribute.String("ratelimit.limiter", "aimd"), attribute.String("ratelimit.unit", "requests/s"))
 }

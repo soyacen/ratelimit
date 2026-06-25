@@ -109,7 +109,8 @@ func (l *BBR) Allow(ctx context.Context, _ admission.Request) (context.Context, 
 		return nil, nil, err
 	}
 	cpu, available := cpuReading(l.sample)
-	now, _, ok := l.reserve(cpu, available)
+	now, limit, ok := l.reserve(cpu, available)
+	l.metrics.Capacity(ctx, "bbr", "requests", float64(limit))
 	if !ok {
 		l.metrics.Decision(ctx, "bbr", "concurrency")
 		return nil, nil, admission.Limited("BBR concurrency")

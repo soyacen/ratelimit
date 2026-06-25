@@ -118,7 +118,8 @@ func (l *AIMD) Allow(ctx context.Context, _ admission.Request) (context.Context,
 		return nil, nil, err
 	}
 	cpu, available := cpuReading(l.sample)
-	now, _, ok := l.take(cpu, available)
+	now, qps, ok := l.take(cpu, available)
+	l.metrics.Capacity(ctx, "aimd", "requests/s", qps)
 	if !ok {
 		l.metrics.Decision(ctx, "aimd", "rate")
 		return nil, nil, admission.Limited("AIMD rate")
