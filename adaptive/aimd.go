@@ -41,6 +41,7 @@ func DefaultAIMDSettings() AIMDSettings {
 // AIMDConfig selects the CPU signal and optional telemetry.
 type AIMDConfig struct {
 	Settings AIMDSettings
+	// CPUUsage defaults to current cgroup usage on Linux and system-wide usage elsewhere.
 	CPUUsage CPUUsage
 	Metrics  *metrics.Recorder
 }
@@ -65,7 +66,7 @@ func NewAIMD(cfg AIMDConfig) (*AIMD, error) {
 		cfg.Settings = DefaultAIMDSettings()
 	}
 	if cfg.CPUUsage == nil {
-		cfg.CPUUsage = defaultCPU
+		cfg.CPUUsage = defaultCPUSampler()
 	}
 	l := &AIMD{sample: cfg.CPUUsage, metrics: cfg.Metrics}
 	if err := l.Update(cfg.Settings); err != nil {

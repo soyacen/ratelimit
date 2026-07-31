@@ -2,11 +2,14 @@ package metrics_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/soyacen/ratelimit/metrics"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -93,4 +96,24 @@ func TestRecorderExportsDecisionCapacityAndLifecycle(t *testing.T) {
 	}
 	checkPoint(gauge.DataPoints[0].Attributes,
 		attribute.String("ratelimit.limiter", "aimd"), attribute.String("ratelimit.unit", "requests/s"))
+}
+
+type badGaugeMeter struct {
+	noop.Meter
+	err error
+}
+
+func (m badGaugeMeter) Float64Gauge(string, ...metric.Float64GaugeOption) (metric.Float64Gauge, error) {
+	return nil, m.err
+}
+
+func TestRecorderReportsInstrumentErrors(t *testing.T) {
+	if recorder, err := metrics.New(nil); err == nil || recorder != nil {
+		t.Fatalf("nil meter returned %v, %v", recorder, err)
+	}
+	failure := errors.New("gauge registration failed")
+	recorder, err := metrics.New(badGaugeMeter{err: failure})
+	if recorder != nil || !errors.Is(err, failure) {
+		t.Fatalf("failed meter returned %v, %v", recorder, err)
+	}
 }

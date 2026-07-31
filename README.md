@@ -1,25 +1,106 @@
 # ratelimit
 
-A Go module for request admission and rate limiting.
+四种独立限流器实现同一个 `ratelimit.Limiter` 接口。每个中间件入口接收一种限流器。
 
-The local limiter enforces a global token bucket for each instance.
+| 构造函数     | 限流行为                                      | 规则范围               |
+| ------------ | --------------------------------------------- | ---------------------- |
+| `NewLocal` | 令牌桶控制 QPS 和突发容量                     | 服务实例内的全局和接口 |
+| `NewBBR`   | BBR 根据 CPU 和滚动吞吐、延迟估算在途并发上限 | 服务实例级全局         |
+| `NewAIMD`  | AIMD 根据负载调整自己的令牌桶 QPS             | 服务实例级全局         |
+| `NewRedis` | Redis 租约控制跨实例的在途并发                | 集群范围的全局和接口   |
 
-Wrap HTTP handlers with NewHttp.
+## HTTP 和 gRPC 接入
 
-Use NewGrpc as a gRPC unary server interceptor.
+```go
+l, err := ratelimit.NewLocal(ratelimit.LocalConfig{
+    Rules: ratelimit.LocalRules{
+        Version: 1,
+        Global:  &ratelimit.Rate{QPS: 1000, Burst: 200},
+        Endpoints: map[string]ratelimit.Rate{
+            "GET /orders/{id}":     {QPS: 100, Burst: 20},
+            "/orders.Order/Get":  {QPS: 100, Burst: 20},
+        },
+    },
+})
+if err != nil {
+    return err
+}
 
-Use NewGrpc as a gRPC unary server interceptor.
+httpHandler := ratelimit.NewHttp(l)(mux)
+httpMiddlewareFunc := ratelimit.NewHttpFunc(l)
+grpcServer := grpc.NewServer(grpc.UnaryInterceptor(ratelimit.NewGrpc(l)))
+```
 
-Standard ServeMux route templates can be used as endpoint rules.
+`NewHttp` 可以在包装标准库 `http.ServeMux` 时解析已注册的路由模板。自定义路由器在入口使用 `ratelimit.WithHTTPRoute(r, "GET /orders/{id}")` 传入稳定的规则键。缺少路由键时执行全局规则。gRPC Unary 使用完整方法名。
 
-Standard ServeMux route templates can be used as endpoint rules.
+本地和 Redis 限流器须通过所有命中的规则。配额用尽返回 HTTP `429` 或 gRPC `ResourceExhausted`。Redis 不可用且无法降级时返回 HTTP `503` 或 gRPC `Unavailable`。
 
-BBR and AIMD provide instance-wide adaptive limits.
+可以在挂载时指定需要跳过的路由和 RPC 方法，并统一设置重试提示。传入同一个 BBR 实例可让两个入口共享并发额度。
 
-Use NewRedis for a concurrency limit shared across instances.
+```go
+bbr, err := ratelimit.NewBBR(ratelimit.BBRConfig{})
+if err != nil {
+    return err
+}
 
-Redis fallback must be enabled on every matching rule.
+httpHandler := ratelimit.NewHttpWithOptions(bbr, ratelimit.HTTPOptions{
+    SkipRoutes: []string{"GET /healthz", "GET /jobs/{id}/events"},
+    RetryAfter: time.Second,
+})(mux)
 
-Linux CPU sampling accounts for container quotas.
+grpcServer := grpc.NewServer(grpc.UnaryInterceptor(ratelimit.NewGrpcWithOptions(bbr, ratelimit.GRPCOptions{
+    SkipMethods: []string{"/grpc.health.v1.Health/Check"},
+    RetryAfter:  time.Second,
+})))
+```
 
-Supply an OpenTelemetry meter to record admission decisions.
+`SkipRoutes` 使用精确的已注册路由模板，`SkipMethods` 使用完整 RPC 方法名。自定义路由器也可以用 `NewHttpFuncWithOptions` 接入。`Skip` 可补充业务规则。配置正数 `RetryAfter` 后，HTTP `429` 带有 `Retry-After`，gRPC `ResourceExhausted` 带有 `google.rpc.RetryInfo`。
+
+`OnRejected` 可记录原始准入错误或自定义响应。HTTP 回调在写完响应后返回 `true`，返回 `false` 时由库写入默认响应。gRPC 回调可基于传入的默认状态追加详情，返回 `nil` 时沿用默认状态。
+
+## 自适应限流
+
+* [ ] `NewBBR(ratelimit.BBRConfig{})` 和 `NewAIMD(ratelimit.AIMDConfig{})` 分别使用默认参数。按服务实例复用所选限流器，由受保护的入口共享并发状态或令牌桶。通过 `DefaultBBRSettings` 或 `DefaultAIMDSettings` 获取参数后可自定义预热、硬并发上限、速率边界、调整间隔等设置。应用可以通过 `CPUUsage` 注入自定义采样。
+
+Linux 上，BBR 和 AIMD 默认采样当前 cgroup 的整体 CPU 用量。采样考虑可见的祖先配额和当前 cgroup 的有效 `cpuset`，缺少有效 `cpuset` 时使用系统在线 CPU 数限制容量。cgroup v1 的 CPU 配额和用量需来自同一层级。
+
+在 macOS、Windows 等其他平台上，两者默认通过 gopsutil 采样整机 CPU 利用率，同机其他程序的负载也会影响限流。CPU 样本不可用时，BBR 使用预热并发上限，AIMD 根据已配置且样本充足的延迟或错误率反馈调整，缺少这些反馈时维持当前 QPS。
+
+## Redis 集群并发
+
+```go
+client := redis.NewClient(&redis.Options{
+    Addr:                  "127.0.0.1:6379",
+    ContextTimeoutEnabled: true,
+})
+l, err := ratelimit.NewRedis(ratelimit.RedisConfig{
+    Client:    client,
+    Namespace: "orders",
+})
+if err != nil {
+    return err
+}
+if err := l.Update(ctx, ratelimit.RedisRules{
+    Version: 1,
+    Global:  &ratelimit.RedisLimit{Concurrent: 100},
+    Endpoints: map[string]ratelimit.RedisLimit{
+        "GET /orders/{id}": {Concurrent: 20},
+    },
+}); err != nil {
+    return err
+}
+```
+
+同一服务的所有实例使用相同的 `Namespace`。一处发布规则即可，Redis 申请脚本读取生效上限。用于申请和续租的键按服务位于同一个 Redis Cluster 槽。 [Redis Cluster 规范](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+
+通过 `RedisLimit.Fallback` 为规则显式配置实例内的备用并发上限。全部命中规则允许降级且本地配置快照仍有效时，Redis 不可用才启用备用上限。降级期间仍在执行的请求可能与 Redis 恢复后发放名额的请求重叠。
+
+请求结束时释放名额。续租失效时，中间件取消处理函数的上下文，取消原因为 `ratelimit.ErrLeaseLost`。处理函数应在收到取消后尽快结束。Redis 进程故障后仍依赖 Redis 保留配额状态，主从切换可能丢失已确认的写入。 [Redis Cluster 写入保证](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#write-safety)
+
+## 热更新和指标
+
+配置源通过对应限流器的 `Update` 方法发布完整快照。修改配置时递增 `Version`，回滚时用新版本发布旧配置内容。Redis 降低上限后，在途请求可以继续处理，名额按新上限发放。
+
+用 `metrics.New(meter)` 从应用提供的 OpenTelemetry `metric.Meter` 创建记录器，再传入所选限流器的 `Metrics` 配置。记录器采集准入结果、在途请求数、处理时长、自适应限制及 Redis 租约事件。
+
+BBR 通过 `ratelimit.bbr.rejections` 按 `ratelimit.reason` 统计拒绝次数。原因有 `hard_max`、`cpu_unavailable`、`warmup` 和 `adaptive`。需要在业务日志记录原因时，可以在 `OnRejected` 中用 `errors.As` 读取 `*ratelimit.BBRRejectionError` 的 `Reason` 字段。

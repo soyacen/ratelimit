@@ -37,9 +37,28 @@ func DefaultBBRSettings() BBRSettings {
 // BBRConfig selects the CPU signal and optional telemetry.
 type BBRConfig struct {
 	Settings BBRSettings
+	// CPUUsage defaults to current cgroup usage on Linux and system-wide usage elsewhere.
 	CPUUsage CPUUsage
 	Metrics  *metrics.Recorder
 }
+
+// BBRRejectionReason identifies the limit that rejected a request.
+type BBRRejectionReason string
+
+const (
+	BBRHardMax        BBRRejectionReason = "hard_max"
+	BBRCPUUnavailable BBRRejectionReason = "cpu_unavailable"
+	BBRWarmup         BBRRejectionReason = "warmup"
+	BBRAdaptive       BBRRejectionReason = "adaptive"
+)
+
+// BBRRejectionError describes a BBR rejection and unwraps to ErrLimited.
+type BBRRejectionError struct {
+	Reason BBRRejectionReason
+}
+
+func (e *BBRRejectionError) Error() string { return admission.ErrLimited.Error() + ": BBR concurrency" }
+func (e *BBRRejectionError) Unwrap() error { return admission.ErrLimited }
 
 type bbrBucket struct {
 	start int64
@@ -52,6 +71,7 @@ type BBR struct {
 	mu          sync.Mutex
 	settings    BBRSettings
 	buckets     []bbrBucket
+	bucketWidth time.Duration
 	sample      CPUUsage
 	metrics     *metrics.Recorder
 	origin      time.Time
@@ -68,7 +88,7 @@ func NewBBR(cfg BBRConfig) (*BBR, error) {
 		cfg.Settings = DefaultBBRSettings()
 	}
 	if cfg.CPUUsage == nil {
-		cfg.CPUUsage = defaultCPU
+		cfg.CPUUsage = defaultCPUSampler()
 	}
 	l := &BBR{sample: cfg.CPUUsage, metrics: cfg.Metrics}
 	if err := l.Update(cfg.Settings); err != nil {
@@ -94,6 +114,7 @@ func (l *BBR) Update(next BBRSettings) error {
 	}
 	if l.settings.Window != next.Window || l.settings.Buckets != next.Buckets {
 		l.buckets = make([]bbrBucket, next.Buckets)
+		l.bucketWidth = next.Window / time.Duration(next.Buckets)
 		l.origin = time.Now()
 	}
 	if l.settings != next {
@@ -109,22 +130,26 @@ func (l *BBR) Allow(ctx context.Context, _ admission.Request) (context.Context, 
 		return nil, nil, err
 	}
 	cpu, available := cpuReading(l.sample)
-	now, limit, ok := l.reserve(cpu, available)
+	now, limit, reason := l.reserve(cpu, available)
 	l.metrics.Capacity(ctx, "bbr", "requests", float64(limit))
-	if !ok {
+	if reason != "" {
 		l.metrics.Decision(ctx, "bbr", "concurrency")
-		return nil, nil, admission.Limited("BBR concurrency")
+		l.metrics.BBRRejected(ctx, string(reason))
+		return nil, nil, &BBRRejectionError{Reason: reason}
 	}
 	return ctx, admission.Track(ctx, l.metrics, "bbr", "allowed", func(admission.Result) {
 		l.complete(now)
 	}), nil
 }
 
-func (l *BBR) reserve(cpu float64, available bool) (time.Time, int64, bool) {
+func (l *BBR) reserve(cpu float64, available bool) (time.Time, int64, BBRRejectionReason) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	estimate := l.capacity(now)
+	var estimate int64
+	if available {
+		estimate = l.capacity(now)
+	}
 	limit := l.settings.HardInFlight
 	overloaded := available && cpu >= l.settings.CPUThreshold
 	switch {
@@ -137,28 +162,42 @@ func (l *BBR) reserve(cpu float64, available bool) (time.Time, int64, bool) {
 		if overloaded {
 			l.recoverTill = now.Add(l.settings.Recovery)
 		}
-		return now, limit, false
+		switch {
+		case l.inFlight >= l.settings.HardInFlight:
+			return now, limit, BBRHardMax
+		case !available:
+			return now, limit, BBRCPUUnavailable
+		case estimate == 0:
+			return now, limit, BBRWarmup
+		default:
+			return now, limit, BBRAdaptive
+		}
 	}
 	l.inFlight++
-	return now, limit, true
+	return now, limit, ""
 }
 
 func (l *BBR) complete(started time.Time) {
+	finished := time.Now()
+	latency := max(time.Millisecond, finished.Sub(started)).Seconds()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now()
-	tick := int64(now.Sub(l.origin) / (l.settings.Window / time.Duration(l.settings.Buckets)))
+	tick := int64(max(0, finished.Sub(l.origin)) / l.bucketWidth)
 	bucket := &l.buckets[tick%int64(len(l.buckets))]
-	if bucket.start != tick {
-		*bucket = bbrBucket{start: tick}
+	// An older completion can acquire the lock after this slot has been
+	// reused by a later bucket. In that case its sample has already expired.
+	if bucket.start <= tick {
+		if bucket.start != tick {
+			*bucket = bbrBucket{start: tick}
+		}
+		bucket.count++
+		bucket.total += latency
 	}
-	bucket.count++
-	bucket.total += max(time.Millisecond, now.Sub(started)).Seconds()
 	l.inFlight--
 }
 
 func (l *BBR) capacity(now time.Time) int64 {
-	period := l.settings.Window / time.Duration(l.settings.Buckets)
+	period := l.bucketWidth
 	tick := int64(now.Sub(l.origin) / period)
 	if l.cached && l.cacheTick == tick {
 		return l.estimated

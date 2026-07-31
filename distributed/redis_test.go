@@ -54,6 +54,58 @@ func expectDenied(t *testing.T, l *distributed.Limiter, endpoint string, want er
 	}
 }
 
+func TestRedisAuthoritativeLimitsAndAtomicScopes(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	expectDenied(t, b, "/orders", ratelimit.ErrUnavailable)
+	rules := ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2},
+		Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1}},
+	}
+	if err := a.Update(context.Background(), rules); err != nil {
+		t.Fatal(err)
+	}
+	_, first := admit(t, a, "/orders")
+	expectDenied(t, b, "/orders", ratelimit.ErrLimited)
+	_, second := admit(t, b, "/other")
+	expectDenied(t, a, "/other", ratelimit.ErrLimited)
+
+	rules.Version, rules.Global = 2, &ratelimit.RedisLimit{Concurrent: 1}
+	if err := a.Update(context.Background(), rules); err != nil {
+		t.Fatal(err)
+	}
+	first(ratelimit.Success)
+	expectDenied(t, b, "/other", ratelimit.ErrLimited)
+	second(ratelimit.Success)
+	_, complete := admit(t, b, "/other")
+	complete(ratelimit.Success)
+	rules.Version = 1
+	stale := newLimiter(t, server.Addr())
+	if err := stale.Update(context.Background(), rules); !errors.Is(err, config.ErrStaleVersion) {
+		t.Fatalf("Redis did not fence a stale writer: %v", err)
+	}
+}
+
+func TestRedisNewRouteRuleAppliesWithoutLocalRefresh(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	ctx := context.Background()
+	if err := a.Update(ctx, ratelimit.RedisRules{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, before := admit(t, b, "/added")
+	before(ratelimit.Success)
+	if err := a.Update(ctx, ratelimit.RedisRules{
+		Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/added": {Concurrent: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admit(t, a, "/added")
+	expectDenied(t, b, "/added", ratelimit.ErrLimited)
+}
+
 func TestRedisConcurrentInstancesShareOneCeiling(t *testing.T) {
 	server := miniredis.RunT(t)
 	limiters := []*distributed.Limiter{newLimiter(t, server.Addr()), newLimiter(t, server.Addr())}
@@ -95,83 +147,6 @@ func TestRedisConcurrentInstancesShareOneCeiling(t *testing.T) {
 	}
 }
 
-func TestRedisNewRouteRuleAppliesWithoutLocalRefresh(t *testing.T) {
-	server := miniredis.RunT(t)
-	a := newLimiter(t, server.Addr())
-	b := newLimiter(t, server.Addr())
-	ctx := context.Background()
-	if err := a.Update(ctx, ratelimit.RedisRules{Version: 1}); err != nil {
-		t.Fatal(err)
-	}
-	_, before := admit(t, b, "/added")
-	before(ratelimit.Success)
-	if err := a.Update(ctx, ratelimit.RedisRules{
-		Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/added": {Concurrent: 1}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	admit(t, a, "/added")
-	expectDenied(t, b, "/added", ratelimit.ErrLimited)
-}
-
-func TestRedisAuthoritativeLimitsAndAtomicScopes(t *testing.T) {
-	server := miniredis.RunT(t)
-	a := newLimiter(t, server.Addr())
-	b := newLimiter(t, server.Addr())
-	expectDenied(t, b, "/orders", ratelimit.ErrUnavailable)
-	rules := ratelimit.RedisRules{
-		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2},
-		Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1}},
-	}
-	if err := a.Update(context.Background(), rules); err != nil {
-		t.Fatal(err)
-	}
-	_, first := admit(t, a, "/orders")
-	expectDenied(t, b, "/orders", ratelimit.ErrLimited)
-	_, second := admit(t, b, "/other")
-	expectDenied(t, a, "/other", ratelimit.ErrLimited)
-
-	rules.Version, rules.Global = 2, &ratelimit.RedisLimit{Concurrent: 1}
-	if err := a.Update(context.Background(), rules); err != nil {
-		t.Fatal(err)
-	}
-	first(ratelimit.Success)
-	expectDenied(t, b, "/other", ratelimit.ErrLimited)
-	second(ratelimit.Success)
-	_, complete := admit(t, b, "/other")
-	complete(ratelimit.Success)
-	rules.Version = 1
-	stale := newLimiter(t, server.Addr())
-	if err := stale.Update(context.Background(), rules); !errors.Is(err, config.ErrStaleVersion) {
-		t.Fatalf("Redis did not fence a stale writer: %v", err)
-	}
-}
-
-func TestRedisRuleUpdateIsIdempotentAndRejectsConflict(t *testing.T) {
-	server := miniredis.RunT(t)
-	a := newLimiter(t, server.Addr())
-	b := newLimiter(t, server.Addr())
-	rules := ratelimit.RedisRules{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1}}
-	if err := a.Update(t.Context(), rules); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Update(t.Context(), rules); err != nil {
-		t.Fatalf("retry of identical rules: %v", err)
-	}
-	for _, invalid := range []ratelimit.RedisRules{
-		{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2}},
-		{Version: 2, Global: &ratelimit.RedisLimit{Concurrent: 0}},
-		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"": {Concurrent: 1}}},
-		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1, Fallback: -1}}},
-	} {
-		if err := b.Update(t.Context(), invalid); err == nil {
-			t.Fatalf("accepted conflicting or invalid rules: %+v", invalid)
-		}
-	}
-	admit(t, b, "/orders")
-	expectDenied(t, a, "/other", ratelimit.ErrLimited)
-}
-
 func TestRedisRenewsAndCancelsOnLostLease(t *testing.T) {
 	server := miniredis.RunT(t)
 	a := newLimiter(t, server.Addr())
@@ -208,6 +183,23 @@ func TestRedisRenewsAndCancelsOnLostLease(t *testing.T) {
 	complete(ratelimit.Success)
 }
 
+func TestRedisFallbackRequiresEveryMatchingRuleToOptIn(t *testing.T) {
+	server := miniredis.RunT(t)
+	l := newLimiter(t, server.Addr())
+	if err := l.Update(context.Background(), ratelimit.RedisRules{
+		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2, Fallback: 1},
+		Endpoints: map[string]ratelimit.RedisLimit{"/strict": {Concurrent: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	expectDenied(t, l, "/strict", ratelimit.ErrUnavailable)
+	_, done := admit(t, l, "/fallback")
+	expectDenied(t, l, "/fallback", ratelimit.ErrLimited)
+	done(ratelimit.Success)
+	admit(t, l, "/fallback")
+}
+
 func TestRedisCanceledHandlerKeepsSlotUntilCompletion(t *testing.T) {
 	server := miniredis.RunT(t)
 	a := newLimiter(t, server.Addr())
@@ -235,23 +227,6 @@ func TestRedisCanceledHandlerKeepsSlotUntilCompletion(t *testing.T) {
 	if _, _, err := a.Allow(ctx, ratelimit.Request{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request returned %v", err)
 	}
-}
-
-func TestRedisFallbackRequiresEveryMatchingRuleToOptIn(t *testing.T) {
-	server := miniredis.RunT(t)
-	l := newLimiter(t, server.Addr())
-	if err := l.Update(context.Background(), ratelimit.RedisRules{
-		Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2, Fallback: 1},
-		Endpoints: map[string]ratelimit.RedisLimit{"/strict": {Concurrent: 2}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	server.Close()
-	expectDenied(t, l, "/strict", ratelimit.ErrUnavailable)
-	_, done := admit(t, l, "/fallback")
-	expectDenied(t, l, "/fallback", ratelimit.ErrLimited)
-	done(ratelimit.Success)
-	admit(t, l, "/fallback")
 }
 
 func TestRedisObservedRevisionInvalidatesOlderFallbackSnapshot(t *testing.T) {
@@ -284,4 +259,29 @@ func TestRedisObservedRevisionInvalidatesOlderFallbackSnapshot(t *testing.T) {
 	done(ratelimit.Success)
 	server.Close()
 	expectDenied(t, b, "/work", ratelimit.ErrUnavailable)
+}
+
+func TestRedisRuleUpdateIsIdempotentAndRejectsConflict(t *testing.T) {
+	server := miniredis.RunT(t)
+	a := newLimiter(t, server.Addr())
+	b := newLimiter(t, server.Addr())
+	rules := ratelimit.RedisRules{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 1}}
+	if err := a.Update(t.Context(), rules); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Update(t.Context(), rules); err != nil {
+		t.Fatalf("retry of identical rules: %v", err)
+	}
+	for _, invalid := range []ratelimit.RedisRules{
+		{Version: 1, Global: &ratelimit.RedisLimit{Concurrent: 2}},
+		{Version: 2, Global: &ratelimit.RedisLimit{Concurrent: 0}},
+		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"": {Concurrent: 1}}},
+		{Version: 2, Endpoints: map[string]ratelimit.RedisLimit{"/orders": {Concurrent: 1, Fallback: -1}}},
+	} {
+		if err := b.Update(t.Context(), invalid); err == nil {
+			t.Fatalf("accepted conflicting or invalid rules: %+v", invalid)
+		}
+	}
+	admit(t, b, "/orders")
+	expectDenied(t, a, "/other", ratelimit.ErrLimited)
 }

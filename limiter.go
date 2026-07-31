@@ -32,12 +32,21 @@ var (
 )
 
 type (
-	LocalConfig  = local.Config
-	RedisConfig  = distributed.Config
-	BBRConfig    = adaptive.BBRConfig
-	BBRSettings  = adaptive.BBRSettings
-	AIMDConfig   = adaptive.AIMDConfig
-	AIMDSettings = adaptive.AIMDSettings
+	LocalConfig        = local.Config
+	RedisConfig        = distributed.Config
+	BBRConfig          = adaptive.BBRConfig
+	BBRSettings        = adaptive.BBRSettings
+	BBRRejectionError  = adaptive.BBRRejectionError
+	BBRRejectionReason = adaptive.BBRRejectionReason
+	AIMDConfig         = adaptive.AIMDConfig
+	AIMDSettings       = adaptive.AIMDSettings
+)
+
+const (
+	BBRHardMax        = adaptive.BBRHardMax
+	BBRCPUUnavailable = adaptive.BBRCPUUnavailable
+	BBRWarmup         = adaptive.BBRWarmup
+	BBRAdaptive       = adaptive.BBRAdaptive
 )
 
 // NewLocal creates an independent instance-local token bucket limiter.
@@ -53,6 +62,12 @@ func NewBBR(cfg BBRConfig) (*adaptive.BBR, error) {
 // DefaultBBRSettings returns the default BBR tuning.
 func DefaultBBRSettings() BBRSettings {
 	return adaptive.DefaultBBRSettings()
+}
+
+// CgroupCPUUsage returns normalized CPU usage for the current Linux cgroup.
+// It reports unavailable until there is a fresh sample and on other platforms.
+func CgroupCPUUsage() (usage float64, available bool) {
+	return adaptive.CgroupCPUUsage()
 }
 
 // NewAIMD creates an instance-wide adaptive rate limiter with its own token bucket.

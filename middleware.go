@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/felixge/httpsnoop"
+	"github.com/soyacen/ratelimit/adaptive"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // Middleware wraps a standard HTTP handler.
@@ -17,13 +22,51 @@ type Middleware = func(http.Handler) http.Handler
 // MiddlewareFunc receives the next HTTP handler as an argument.
 type MiddlewareFunc = func(http.ResponseWriter, *http.Request, http.HandlerFunc)
 
+// HTTPOptions customizes admission for an HTTP middleware.
+type HTTPOptions struct {
+	// SkipRoutes lists exact registered route templates, including any method prefix.
+	SkipRoutes []string
+	// Skip can bypass requests that do not match SkipRoutes. route is empty if unresolved.
+	Skip func(r *http.Request, route string) bool
+	// RetryAfter specifies the retry hint for rejected requests with status 429.
+	RetryAfter time.Duration
+	// OnRejected receives an admission error and its default HTTP status. It
+	// returns true if it wrote a response, or false to use the default response.
+	OnRejected func(w http.ResponseWriter, r *http.Request, route string, err error, statusCode int) bool
+}
+
+// GRPCOptions customizes admission for a gRPC server-side unary interceptor.
+type GRPCOptions struct {
+	// SkipMethods lists exact full RPC method names, including the leading slash.
+	SkipMethods []string
+	// Skip can bypass calls that do not match SkipMethods.
+	Skip func(ctx context.Context, fullMethod string) bool
+	// RetryAfter specifies the RetryInfo delay for ResourceExhausted.
+	RetryAfter time.Duration
+	// OnRejected receives an admission error and its default gRPC status. A
+	// nil or OK result uses the default, including its configured retry hint.
+	OnRejected func(ctx context.Context, fullMethod string, err error, defaultStatus *status.Status) *status.Status
+}
+
 // NewHttp adapts a limiter to the standard HTTP middleware signature.
 func NewHttp(l Limiter) Middleware {
-	run := NewHttpFunc(l)
+	return NewHttpWithOptions(l, HTTPOptions{})
+}
+
+// NewHttpWithOptions adapts a limiter to configurable standard HTTP middleware.
+func NewHttpWithOptions(l Limiter, opts HTTPOptions) Middleware {
+	run := NewHttpFuncWithOptions(l, opts)
+	needsRoute := true
+	switch l.(type) {
+	case *adaptive.BBR, *adaptive.AIMD:
+		// These limiters admit against a single instance-wide policy. Leave
+		// routing to ServeHTTP unless an option needs the matched template.
+		needsRoute = len(opts.SkipRoutes) != 0 || opts.Skip != nil || opts.OnRejected != nil
+	}
 	return func(next http.Handler) http.Handler {
 		resolver, resolvesRoute := next.(httpPatternResolver)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if resolvesRoute && httpRoute(r) == "" {
+			if needsRoute && resolvesRoute && httpRoute(r) == "" {
 				if _, pattern := resolver.Handler(r); pattern != "" {
 					r = WithHTTPRoute(r, pattern)
 				}
@@ -36,17 +79,39 @@ func NewHttp(l Limiter) Middleware {
 // NewHttpFunc adapts a limiter to an HTTP middleware with an explicit invoker.
 // The router should set Request.Pattern or attach a route with WithHTTPRoute.
 func NewHttpFunc(l Limiter) MiddlewareFunc {
+	return NewHttpFuncWithOptions(l, HTTPOptions{})
+}
+
+// NewHttpFuncWithOptions adapts a limiter to configurable HTTP middleware with
+// an explicit invoker. The router supplies the stable route key.
+func NewHttpFuncWithOptions(l Limiter, opts HTTPOptions) MiddlewareFunc {
+	skipped := skippedEndpoints(opts.SkipRoutes)
+	var retryAfter string
+	if opts.RetryAfter > 0 {
+		retryAfter = strconv.FormatInt(int64((opts.RetryAfter-1)/time.Second)+1, 10)
+	}
 	return func(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-		ctx, done, err := l.Allow(r.Context(), Request{Endpoint: httpRoute(r)})
+		route := httpRoute(r)
+		if _, skip := skipped[route]; skip || opts.Skip != nil && opts.Skip(r, route) {
+			next(w, r)
+			return
+		}
+		ctx, done, err := l.Allow(r.Context(), Request{Endpoint: route})
 		if err != nil {
 			code := http.StatusInternalServerError
 			switch {
 			case errors.Is(err, ErrLimited):
 				code = http.StatusTooManyRequests
+				if retryAfter != "" {
+					w.Header().Set("Retry-After", retryAfter)
+				}
 			case errors.Is(err, ErrUnavailable):
 				code = http.StatusServiceUnavailable
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				code = http.StatusRequestTimeout
+			}
+			if opts.OnRejected != nil && opts.OnRejected(w, r, route, err, code) {
+				return
 			}
 			http.Error(w, http.StatusText(code), code)
 			return
@@ -72,28 +137,52 @@ func NewHttpFunc(l Limiter) MiddlewareFunc {
 
 // NewGrpc adapts a limiter to a server-side unary interceptor.
 func NewGrpc(l Limiter) grpc.UnaryServerInterceptor {
+	return NewGrpcWithOptions(l, GRPCOptions{})
+}
+
+// NewGrpcWithOptions adapts a limiter to a configurable server-side unary interceptor.
+func NewGrpcWithOptions(l Limiter, opts GRPCOptions) grpc.UnaryServerInterceptor {
+	skipped := skippedEndpoints(opts.SkipMethods)
+	limited := status.New(codes.ResourceExhausted, "rate limit exceeded")
+	if opts.RetryAfter > 0 {
+		withRetry, err := limited.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(opts.RetryAfter)})
+		if err == nil {
+			limited = withRetry
+		}
+	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		ctx, done, err := l.Allow(ctx, Request{Endpoint: info.FullMethod})
+		method := info.FullMethod
+		if _, skip := skipped[method]; skip || opts.Skip != nil && opts.Skip(ctx, method) {
+			return next(ctx, req)
+		}
+		admitted, done, err := l.Allow(ctx, Request{Endpoint: method})
 		if err != nil {
+			var rejected *status.Status
 			switch {
 			case errors.Is(err, ErrLimited):
-				return nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
+				rejected = limited
 			case errors.Is(err, ErrUnavailable):
-				return nil, status.Error(codes.Unavailable, "limiter unavailable")
+				rejected = status.New(codes.Unavailable, "limiter unavailable")
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-				return nil, status.FromContextError(err).Err()
+				rejected = status.FromContextError(err)
 			default:
-				return nil, status.Error(codes.Internal, "rate limiter failed")
+				rejected = status.New(codes.Internal, "rate limiter failed")
 			}
+			if opts.OnRejected != nil {
+				if custom := opts.OnRejected(ctx, method, err, rejected); custom != nil && custom.Code() != codes.OK {
+					rejected = custom
+				}
+			}
+			return nil, rejected.Err()
 		}
 		if done == nil {
-			return next(ctx, req)
+			return next(admitted, req)
 		}
 		result := Panic
 		defer func() { done(result) }()
-		response, handlerErr := next(ctx, req)
+		response, handlerErr := next(admitted, req)
 		switch {
-		case ctx.Err() != nil, status.Code(handlerErr) == codes.Canceled:
+		case admitted.Err() != nil, status.Code(handlerErr) == codes.Canceled:
 			result = Canceled
 		default:
 			switch status.Code(handlerErr) {
@@ -105,4 +194,17 @@ func NewGrpc(l Limiter) grpc.UnaryServerInterceptor {
 		}
 		return response, handlerErr
 	}
+}
+
+func skippedEndpoints(endpoints []string) map[string]struct{} {
+	if len(endpoints) == 0 {
+		return nil
+	}
+	skipped := make(map[string]struct{}, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint != "" {
+			skipped[endpoint] = struct{}{}
+		}
+	}
+	return skipped
 }
