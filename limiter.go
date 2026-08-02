@@ -7,6 +7,7 @@ import (
 	"github.com/soyacen/ratelimit/distributed"
 	"github.com/soyacen/ratelimit/internal/admission"
 	"github.com/soyacen/ratelimit/local"
+	"github.com/soyacen/ratelimit/rediswindow"
 )
 
 // Limiter reserves capacity before calling a handler. On success callers
@@ -34,6 +35,7 @@ var (
 type (
 	LocalConfig        = local.Config
 	RedisConfig        = distributed.Config
+	RedisWindowConfig  = rediswindow.Config
 	BBRConfig          = adaptive.BBRConfig
 	BBRSettings        = adaptive.BBRSettings
 	BBRRejectionError  = adaptive.BBRRejectionError
@@ -85,9 +87,16 @@ func NewRedis(cfg RedisConfig) (*distributed.Limiter, error) {
 	return distributed.New(cfg)
 }
 
+// NewRedisWindow creates a Redis limiter that counts admissions in rolling
+// windows for each endpoint and business value across service instances.
+func NewRedisWindow(cfg RedisWindowConfig) (*rediswindow.Limiter, error) {
+	return rediswindow.New(cfg)
+}
+
 var (
 	_ Limiter = (*local.Limiter)(nil)
 	_ Limiter = (*adaptive.BBR)(nil)
 	_ Limiter = (*adaptive.AIMD)(nil)
 	_ Limiter = (*distributed.Limiter)(nil)
+	_ Limiter = (*rediswindow.Limiter)(nil)
 )

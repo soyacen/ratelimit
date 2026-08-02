@@ -11,9 +11,10 @@ var (
 	ErrUnavailable = errors.New("limiter unavailable")
 )
 
-// Request identifies the endpoint using a stable HTTP route or full RPC method.
+// Request identifies the endpoint and optionally the business value being limited.
 type Request struct {
-	Endpoint string
+	Endpoint    string // Stable HTTP route or full RPC method.
+	BusinessKey string // Application-supplied identity, such as a user ID or IP.
 }
 
 // Result is the transport-independent outcome of processing an admitted request.

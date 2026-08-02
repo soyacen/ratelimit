@@ -28,6 +28,9 @@ type HTTPOptions struct {
 	SkipRoutes []string
 	// Skip can bypass requests that do not match SkipRoutes. route is empty if unresolved.
 	Skip func(r *http.Request, route string) bool
+	// BusinessKey extracts an identity for business-value limits after Skip checks.
+	// Return an empty string when the identity is unavailable.
+	BusinessKey func(r *http.Request, route string) string
 	// RetryAfter specifies the retry hint for rejected requests with status 429.
 	RetryAfter time.Duration
 	// OnRejected receives an admission error and its default HTTP status. It
@@ -41,6 +44,9 @@ type GRPCOptions struct {
 	SkipMethods []string
 	// Skip can bypass calls that do not match SkipMethods.
 	Skip func(ctx context.Context, fullMethod string) bool
+	// BusinessKey extracts an identity for business-value limits after Skip checks.
+	// Return an empty string when the identity is unavailable.
+	BusinessKey func(ctx context.Context, req any, fullMethod string) string
 	// RetryAfter specifies the RetryInfo delay for ResourceExhausted.
 	RetryAfter time.Duration
 	// OnRejected receives an admission error and its default gRPC status. A
@@ -61,7 +67,7 @@ func NewHttpWithOptions(l Limiter, opts HTTPOptions) Middleware {
 	case *adaptive.BBR, *adaptive.AIMD:
 		// These limiters admit against a single instance-wide policy. Leave
 		// routing to ServeHTTP unless an option needs the matched template.
-		needsRoute = len(opts.SkipRoutes) != 0 || opts.Skip != nil || opts.OnRejected != nil
+		needsRoute = len(opts.SkipRoutes) != 0 || opts.Skip != nil || opts.BusinessKey != nil || opts.OnRejected != nil
 	}
 	return func(next http.Handler) http.Handler {
 		resolver, resolvesRoute := next.(httpPatternResolver)
@@ -96,7 +102,11 @@ func NewHttpFuncWithOptions(l Limiter, opts HTTPOptions) MiddlewareFunc {
 			next(w, r)
 			return
 		}
-		ctx, done, err := l.Allow(r.Context(), Request{Endpoint: route})
+		input := Request{Endpoint: route}
+		if opts.BusinessKey != nil {
+			input.BusinessKey = opts.BusinessKey(r, route)
+		}
+		ctx, done, err := l.Allow(r.Context(), input)
 		if err != nil {
 			code := http.StatusInternalServerError
 			switch {
@@ -155,7 +165,11 @@ func NewGrpcWithOptions(l Limiter, opts GRPCOptions) grpc.UnaryServerInterceptor
 		if _, skip := skipped[method]; skip || opts.Skip != nil && opts.Skip(ctx, method) {
 			return next(ctx, req)
 		}
-		admitted, done, err := l.Allow(ctx, Request{Endpoint: method})
+		input := Request{Endpoint: method}
+		if opts.BusinessKey != nil {
+			input.BusinessKey = opts.BusinessKey(ctx, req, method)
+		}
+		admitted, done, err := l.Allow(ctx, input)
 		if err != nil {
 			var rejected *status.Status
 			switch {

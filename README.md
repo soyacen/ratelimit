@@ -1,6 +1,6 @@
 # ratelimit
 
-四种独立限流器实现同一个 `ratelimit.Limiter` 接口。每个中间件入口接收一种限流器。
+五种独立限流器实现同一个 `ratelimit.Limiter` 接口。每个中间件入口接收一种限流器。
 
 | 构造函数     | 限流行为                                      | 规则范围               |
 | ------------ | --------------------------------------------- | ---------------------- |
@@ -8,6 +8,7 @@
 | `NewBBR`   | BBR 根据 CPU 和滚动吞吐、延迟估算在途并发上限 | 服务实例级全局         |
 | `NewAIMD`  | AIMD 根据负载调整自己的令牌桶 QPS             | 服务实例级全局         |
 | `NewRedis` | Redis 租约控制跨实例的在途并发                | 集群范围的全局和接口   |
+| `NewRedisWindow` | Redis 滚动窗口限制跨实例的请求次数    | 集群范围的接口和业务值 |
 
 ## HTTP 和 gRPC 接入
 
@@ -31,7 +32,7 @@ httpMiddlewareFunc := ratelimit.NewHttpFunc(l)
 grpcServer := grpc.NewServer(grpc.UnaryInterceptor(ratelimit.NewGrpc(l)))
 ```
 
-`NewHttp` 可以在包装标准库 `http.ServeMux` 时解析已注册的路由模板。自定义路由器在入口使用 `ratelimit.WithHTTPRoute(r, "GET /orders/{id}")` 传入稳定的规则键。缺少路由键时执行全局规则。gRPC Unary 使用完整方法名。
+`NewHttp` 可以在包装标准库 `http.ServeMux` 时解析已注册的路由模板。自定义路由器在入口使用 `ratelimit.WithHTTPRoute(r, "GET /orders/{id}")` 传入稳定的规则键。缺少路由键时，仅应用已配置的全局规则。gRPC Unary 使用完整方法名。
 
 本地和 Redis 限流器须通过所有命中的规则。配额用尽返回 HTTP `429` 或 gRPC `ResourceExhausted`。Redis 不可用且无法降级时返回 HTTP `503` 或 gRPC `Unavailable`。
 
@@ -97,9 +98,59 @@ if err := l.Update(ctx, ratelimit.RedisRules{
 
 请求结束时释放名额。续租失效时，中间件取消处理函数的上下文，取消原因为 `ratelimit.ErrLeaseLost`。处理函数应在收到取消后尽快结束。Redis 进程故障后仍依赖 Redis 保留配额状态，主从切换可能丢失已确认的写入。 [Redis Cluster 写入保证](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#write-safety)
 
+## 按业务值限制请求次数
+
+`NewRedisWindow` 按接口和业务值计数。下面的配置给每个 HTTP 客户端 IP 和每个 gRPC 用户分别设置三个滚动窗口。每次准入同时检查过去 24 小时、1 小时和 1 分钟的请求次数。配额耗尽返回 HTTP `429` 或 gRPC `ResourceExhausted`。
+
+```go
+client := redis.NewClient(&redis.Options{
+    Addr:                  "127.0.0.1:6379",
+    ContextTimeoutEnabled: true,
+})
+windows := []ratelimit.WindowLimit{
+    {Window: 24 * time.Hour, Requests: 10},
+    {Window: time.Hour, Requests: 5},
+    {Window: time.Minute, Requests: 1},
+}
+l, err := ratelimit.NewRedisWindow(ratelimit.RedisWindowConfig{
+    Client:    client,
+    Namespace: "orders-v1",
+    Endpoints: map[string][]ratelimit.WindowLimit{
+        "GET /orders/{id}":  windows,
+        "/orders.Order/Get": windows,
+    },
+})
+if err != nil {
+    return err
+}
+
+httpHandler := ratelimit.NewHttpWithOptions(l, ratelimit.HTTPOptions{
+    BusinessKey: func(r *http.Request, _ string) string {
+        addr, err := netip.ParseAddrPort(r.RemoteAddr)
+        if err != nil {
+            return ""
+        }
+        return addr.Addr().Unmap().String()
+    },
+})(mux)
+
+grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
+    authInterceptor,
+    ratelimit.NewGrpcWithOptions(l, ratelimit.GRPCOptions{
+        BusinessKey: func(ctx context.Context, _ any, _ string) string {
+            return authenticatedUserID(ctx) // 由应用从认证上下文读取。
+        },
+    }),
+))
+```
+
+`BusinessKey` 可以返回用户名或其他稳定的业务值。HTTP 示例使用直连地址。服务部署在反向代理后面时，可改为从可信代理中间件读取客户端 IP。直接调用 `Allow` 时使用 `Request.BusinessKey`。业务值为空或接口没有规则时跳过 Redis。需要限流的请求在 Redis 不可用时返回 HTTP `503` 或 gRPC `Unavailable`。
+
+窗口时长使用正整数毫秒。计数以准入为准。同一限流器的所有副本使用相同的命名空间和接口规则。规则在构造时固定，修改时统一切换到新命名空间，计数从零开始，旧记录按窗口时长自动过期。
+
 ## 热更新和指标
 
-配置源通过对应限流器的 `Update` 方法发布完整快照。修改配置时递增 `Version`，回滚时用新版本发布旧配置内容。Redis 降低上限后，在途请求可以继续处理，名额按新上限发放。
+支持热更新的限流器通过 `Update` 方法接收完整快照。修改配置时递增 `Version`，回滚时用新版本发布旧配置内容。Redis 并发限流降低上限后，在途请求可以继续处理，名额按新上限发放。
 
 用 `metrics.New(meter)` 从应用提供的 OpenTelemetry `metric.Meter` 创建记录器，再传入所选限流器的 `Metrics` 配置。记录器采集准入结果、在途请求数、处理时长、自适应限制及 Redis 租约事件。
 
